@@ -10,7 +10,9 @@ After that config lives at %LOCALAPPDATA%\\chumstats\\config.json and friends
 never have to touch a .env file.
 
 Single-click opens the live overlay. Right-click: Open Web UI / Settings /
-Restart Server / Show Logs Folder / Quit.
+Restart Server / Show Logs Folder / Quit (asks first: quitting stops tracking).
+Each start also refreshes the "ChumStats" Start menu entry (shortcut.py), so
+Windows Search finds it again after a quit.
 """
 
 from __future__ import annotations
@@ -489,9 +491,14 @@ class StateMonitor(threading.Thread):
         if self._paused:
             color = "red"
             title = "Chumstats - paused (transmission off)"
+        elif not self._server_up and self._server.alive():
+            # Startup runs the raw-event backfill + prune on the local DB first;
+            # on a 1.5 GB DB that takes about a minute. Not a fault: say so.
+            color = "yellow"
+            title = "Chumstats - starting up"
         elif not self._server_up:
             color = "red"
-            title = "Chumstats - not running (starting up, or crashed - check logs)"
+            title = "Chumstats - not running (crashed - check logs)"
         elif not self._rl_connected and self._stats_api_off:
             color = "red"
             title = ("Chumstats - ⚠ RL Stats API is OFF - matches are NOT "
@@ -701,6 +708,28 @@ class TrayApp:
             pass
 
     def _on_quit(self, icon=None, item=None) -> None:
+        # Quitting stops tracking; matches played meanwhile are lost (live-only
+        # capture). Confirm first, off the tray thread so the menu stays live.
+        threading.Thread(target=self._confirm_quit, daemon=True).start()
+
+    def _confirm_quit(self) -> None:
+        if os.name == "nt":
+            try:
+                import ctypes
+                MB_YESNO, MB_ICONQUESTION, MB_TOPMOST, IDYES = 0x4, 0x20, 0x40000, 6
+                answer = ctypes.windll.user32.MessageBoxW(
+                    None,
+                    "Quit ChumStats?\n\nGames are not tracked while it is closed. "
+                    "To start it again, press the Windows key and type ChumStats.",
+                    "ChumStats", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST)
+                if answer != IDYES:
+                    log.info("menu: quit cancelled")
+                    return
+            except Exception:
+                log.exception("quit confirm dialog failed; quitting anyway")
+        self._quit()
+
+    def _quit(self) -> None:
         log.info("menu: quit")
         self.monitor.stop()
         self.server.stop()
@@ -712,6 +741,14 @@ class TrayApp:
 
     def run(self) -> None:
         log.info("tray app starting; repo=%s", REPO_ROOT)
+
+        def _shortcut() -> None:
+            try:
+                from .shortcut import ensure_start_menu_shortcut
+                ensure_start_menu_shortcut()
+            except Exception:
+                log.exception("start menu shortcut failed")
+        threading.Thread(target=_shortcut, name="chumstats-shortcut", daemon=True).start()
         self.server.start()
         self.monitor.start()
         self.icon.run()  # blocks until icon.stop()
@@ -754,7 +791,13 @@ def _acquire_single_instance() -> bool:
 
 def main() -> int:
     if not _acquire_single_instance():
-        log.info("another Chumstats tray instance is already running; exiting")
+        # Launched again from Start / Search while already running: show the
+        # web UI so the click visibly does something, and never start a second copy.
+        log.info("another Chumstats tray instance is already running; opening web UI")
+        try:
+            open_live()
+        except Exception:
+            pass
         return 0
     try:
         # First-run wizard: blocks the main thread until the user closes it.
