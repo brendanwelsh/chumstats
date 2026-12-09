@@ -382,7 +382,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         from fastapi.responses import RedirectResponse
         return RedirectResponse(url="/")
 
-    @_gated_get("/player/{name}")
+    @_gated_get("/player/{name:path}")
     async def player_page(name: str, include_bots: int = 0,
                           mode: int | None = None,
                           platform: str | None = None,
@@ -670,7 +670,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
             window_days=window_days,
         ))
 
-    @_gated_get("/club/{club_name}")
+    @_gated_get("/club/{club_name:path}")
     async def club_detail(club_name: str, include_bots: int = 0,
                            mode: int | None = None, window: str | None = None):
         if store is None:

@@ -158,3 +158,17 @@ def test_hit_and_goal_speed_maxima_and_touch_rows(store):
     page = page.body.decode() if hasattr(page, "body") else page
     assert f'<span class="tp-name">{long_name}</span>' in page
     assert "Hardest hit" in page and "Demos taken" in page
+
+
+def test_player_name_with_slash_links_to_its_profile(tmp_path):
+    """A '/' in a name is sent as %2F; the server decodes it, so the route must
+    accept slashes (12/9: 'F/A-18 Super ...' linked to a 404)."""
+    st = Store(str(tmp_path / "s.db"))
+    with st._conn(scoped=False) as con:
+        _match(con, GUID, 1.7e9, [("Steam|9|0", "F/A-18 Hornet", 0, 0, 1),
+                                   ("Steam|2|0", "Bob", 1, 0, 0)])
+    c = fastapi_testclient.TestClient(server.make_app(server.Broadcaster(), store=st))
+    href = re.search(r'href="(/player/F%2FA-18[^"]*)"', c.get("/players").text).group(1)
+    r = c.get(href.replace("&amp;", "&"))
+    assert r.status_code == 200
+    assert "F/A-18 Hornet" in r.text
