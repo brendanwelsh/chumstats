@@ -1860,12 +1860,12 @@ def _map_body_html(kind: str, data: dict, *, compact: bool, key: str) -> str:
                 f'<div class="fm-empty">No {unit} in this sample.</div></div>')
     extra = ""
     if kind == "touches":
-        img = _heat_png_data_uri(pts, fm.GEOM, 0, compact, alpha=fm.HEAT_ALPHA)
-        img_l = _heat_png_data_uri(pts, fm.GEOM, "light", compact, alpha=fm.HEAT_ALPHA)
+        # Thermal ramp (cool -> hot) in both themes: his ask 11/23, heat maps in
+        # heat colours like the first version, not the single-blue ramp.
+        img = _heat_png_data_uri(pts, fm.GEOM, None, compact)
         box = (f'x="{fm.PAD_X}" y="{fm.PAD_Y}" width="{fm.PITCH_W}" '
                f'height="{fm.PITCH_H}" preserveAspectRatio="none"')
-        inner = (f'<image class="fm-heat-dark" href="{img}" {box}/>'
-                 f'<image class="fm-heat-light" href="{img_l}" {box}/>')
+        inner = f'<image href="{img}" {box}/>'
         th = data.get("thirds") or {}
         tot = sum(th.values()) or 1
         legend = fm.LEGENDS["touches"]
@@ -2468,7 +2468,7 @@ def _players_directory_html(store, self_primary_id: str | None = None,
             <td><a class="player-link" href="{href}">{html.escape(r["name"])}</a> {tag}</td>
             <td class="plat-cell" title="{html.escape(r["platform"] or '')}">{_platform_icon_html(r["platform"], size=15)}</td>
             <td class="num tnum">{r["n"]}</td>
-            <td class="num tnum" style="white-space:nowrap"><b>{wins}</b><span class="dim">-{r["n"] - wins}</span> <span class="dim">({winpct:.0f}%)</span></td>
+            <td class="num tnum" style="white-space:nowrap"><b>{wins}</b><span class="dim">-{r["n"] - wins}</span> <span class="dim wl-pct">({winpct:.0f}%)</span></td>
             {_stat_cols_td(r)}
           </tr>
         """
@@ -2503,7 +2503,7 @@ def _players_directory_html(store, self_primary_id: str | None = None,
       <h1>All players</h1>
       <p class="caption">Every player from any recorded match. Click a name to see their full stats.</p>
       {sort_toolbar}
-      <section class="tscroll">
+      <section class="tscroll players-wrap">
         <table class="players-table">
           <thead><tr>
             <th class="num rank">#</th>
@@ -9239,6 +9239,20 @@ td.rank, th.rank { color: var(--text-faint); font-weight: 600;
 .players-table td:nth-child(1) { font-weight: 600; }
 .players-table .player-link { color: var(--text); text-decoration: none; border-bottom: 1px dotted var(--border); }
 .players-table .player-link:hover { color: var(--accent); border-color: var(--accent); }
+/* Phones: the stat block scrolled off-screen, so the page showed names only
+   (11/23 "the players page needs work"). Keep the columns that rank people. */
+@media (max-width: 600px) {
+  .players-table th:nth-child(3), .players-table td:nth-child(3),
+  .players-table th:nth-child(6), .players-table td:nth-child(6),
+  .players-table th:nth-child(8), .players-table td:nth-child(8),
+  .players-table th:nth-child(10), .players-table td:nth-child(10),
+  .players-table th:nth-child(9), .players-table td:nth-child(9),
+  .players-table th:nth-child(11), .players-table td:nth-child(11) { display: none; }
+  .players-table th, .players-table td { padding-left: 6px; padding-right: 6px; }
+  .players-wrap { padding: 12px 8px; }
+  .players-table td:nth-child(2) { max-width: 116px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .players-table .wl-pct { display: block; font-size: 11px; }
+}
 
 /* Overlay picker - single-column 4-row stack, each card spans the page */
 .overlay-grid {
@@ -10088,10 +10102,6 @@ table.history th .rl-icon,
 .fm-thirds span { border-top: 2px solid var(--border); padding-top: 4px; }
 .fm-thirds b { color: var(--text); font-weight: 700; }
 .fm-grid { display: grid; grid-template-columns: minmax(0, 760px); justify-content: center; gap: 22px; }
-.fm-heat-light { display: none; }
-[data-theme="light"] .fm-heat-light { display: inline; }
-[data-theme="light"] .fm-heat-dark { display: none; }
-[data-theme="light"] .fm-sw-heat { background: linear-gradient(90deg, rgba(158,204,242,0.4), rgb(26,116,176), rgb(10,33,77)); }
 .fm-grid-multi { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 18px; }
 .fm-grid > .fm-col { min-width: 0; }
 .fm-who { font-weight: 700; font-size: 13px; margin-bottom: 8px; overflow-wrap: anywhere; }
@@ -10133,7 +10143,7 @@ table.history th .rl-icon,
 .fm-sw-goal { background: var(--fm-dot); }
 .fm-sw-path { width: 14px; height: 2px; border-radius: 0; background: var(--fm-dot); opacity: 0.5; }
 .fm-sw-pass { width: 14px; height: 2px; border-radius: 0; background: var(--fm-dot); }
-.fm-sw-heat { width: 22px; height: 7px; border-radius: 0; background: linear-gradient(90deg, rgba(38,110,200,0.2), rgb(38,110,200), rgb(120,200,255), rgb(235,248,255)); }
+.fm-sw-heat { width: 22px; height: 7px; border-radius: 0; background: linear-gradient(90deg, rgb(33,26,82), rgb(26,92,176) 26%, rgb(40,176,150) 50%, rgb(214,209,60) 70%, rgb(240,120,40) 86%, rgb(220,40,40)); }
 .fm-sw-none { display: none; }
 .fm-empty { padding: 34px 12px; text-align: center; color: var(--text-faint); font-size: 12.5px;
   background: var(--fm-turf); border: 1px solid var(--border); }
