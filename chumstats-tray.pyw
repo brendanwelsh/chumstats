@@ -31,5 +31,14 @@ if __name__ == "__main__":
         sys.argv = [sys.argv[0]] + sys.argv[2:]
         from chumstats.cli import main as cli_main
         raise SystemExit(cli_main())
+    # Single instance (2026-12-11): a second launch (Start menu while the Run-key copy is up) exits.
+    if sys.platform == "win32":
+        import ctypes
+        _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _k32.CreateMutexW.restype = ctypes.c_void_p
+        _k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        _mutex = _k32.CreateMutexW(None, False, "Local\\ChumStatsTraySingleton")
+        if ctypes.get_last_error() == 183:
+            raise SystemExit(0)
     from chumstats.tray import main as tray_main
     raise SystemExit(tray_main())
