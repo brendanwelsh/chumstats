@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import html
+import math
+import os
 import json
 import logging
 import mimetypes
@@ -64,10 +66,16 @@ _Text  = Annotated[str, Field(max_length=200)]
 _Tag   = Annotated[str, Field(max_length=32)]
 
 
+class RawEventUpload(BaseModel):
+    # Typed so a malformed entry is a 422, not a KeyError/500 the client retries.
+    event: Annotated[str, Field(max_length=64)]
+    payload: Annotated[str, Field(max_length=1_000_000)]
+
+
 class PlayerRowUpload(BaseModel):
     primary_id: _Text
     name: _Text
-    team_num: Annotated[int, Field(ge=-1, le=8)]
+    team_num: Annotated[int, Field(ge=0, le=1)]  # Soccar is two teams; anything else 500s the match page
     goals: _Count = 0
     shots: _Count = 0
     assists: _Count = 0
@@ -102,7 +110,7 @@ class MatchSummaryUpload(BaseModel):
     team1_name: _Text = "Orange"
     team0_color: _Tag = ""
     team1_color: _Tag = ""
-    winner_team_num: Annotated[int, Field(ge=-1, le=8)]
+    winner_team_num: Annotated[int, Field(ge=0, le=1)]  # v2.76 no-contest (-1) is never a result
     is_online: bool = True
     crossbar_hits: _Count = 0
     parser_version: Annotated[int, Field(ge=0, le=1_000_000)] = 0
@@ -121,14 +129,14 @@ class MatchSummaryUpload(BaseModel):
     # can't overwrite each other's earlier upload.
     # Generous caps: a real match is nowhere near a million of any of these;
     # the bound just stops a single upload from carrying a memory-blowing list.
-    ball_touches: list[dict] = Field(default_factory=list, max_length=1_000_000)
-    goal_events: list[dict] = Field(default_factory=list, max_length=1_000_000)
+    ball_touches: list[dict] = Field(default_factory=list, max_length=50_000)
+    goal_events: list[dict] = Field(default_factory=list, max_length=1_000)
     # Lifecycle/scoring raw events (BallHit, GoalScored, CrossbarHit,
     # StatfeedEvent, MatchCreated/Initialized/Ended/Destroyed, RoundStarted,
     # etc.). Excludes UpdateState (the 30 Hz position firehose) to keep the
     # payload to ~30 KB gzipped. Each entry: {"event": str, "payload": str}.
     # First-writer-wins per match — server skips if any raw_events exist.
-    raw_events: list[dict] = Field(default_factory=list, max_length=1_000_000)
+    raw_events: list[RawEventUpload] = Field(default_factory=list, max_length=500_000)
 
 
 def _impossible_match_reason(team0_score, team1_score, rows) -> str | None:
@@ -308,9 +316,28 @@ def make_app(broadcaster: Broadcaster, *, store=None,
     host): the /live feed is structurally dead there, so the Live nav link +
     pip are hidden (the route itself still exists for direct hits).
     """
-    global _LIVE_AVAILABLE
+    global _LIVE_AVAILABLE, _STORE
     _LIVE_AVAILABLE = live_enabled
+    _STORE = store
     app = FastAPI(title="chumstats")
+
+    from starlette.exceptions import HTTPException as _StarletteHTTPException
+    from fastapi.exception_handlers import http_exception_handler as _default_http_handler
+
+    @app.exception_handler(_StarletteHTTPException)
+    async def _html_not_found(request: Request, exc: _StarletteHTTPException):
+        # Browsers that hit a missing page get the site's own page, not raw JSON.
+        # API and static paths keep the default JSON answer.
+        path = request.url.path
+        wants_html = "text/html" in (request.headers.get("accept") or "")
+        if (exc.status_code == 404 and request.method == "GET" and wants_html
+                and not path.startswith(("/api/", "/static/"))):
+            body = ('<section style="text-align:center;padding:80px 20px">'
+                    '<h1>Page not found</h1>'
+                    '<p class="dim">That page does not exist.</p>'
+                    '<p><a href="/">Go to the home page</a></p></section>')
+            return HTMLResponse(_page_wrap("Not found", body, with_sidebar=False), status_code=404)
+        return await _default_http_handler(request, exc)
 
     if OVERLAY_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(OVERLAY_DIR)), name="static")
@@ -355,7 +382,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         from fastapi.responses import RedirectResponse
         return RedirectResponse(url="/")
 
-    @_gated_get("/player/{name}")
+    @_gated_get("/player/{name:path}")
     async def player_page(name: str, include_bots: int = 0,
                           mode: int | None = None,
                           platform: str | None = None,
@@ -387,6 +414,27 @@ def make_app(broadcaster: Broadcaster, *, store=None,
                                     platform_filter=platform or None,
                                     window_days=window_days)
         if not d.overview.lines:
+            # Known player, just nothing since the admin's stats start point:
+            # a fresh slate, not a missing player.
+            if store.get_stats_since() is not None and store.resolve_player_name(name):
+                return HTMLResponse(_page_wrap(name, f"""
+                  <h1>{html.escape(name)}</h1>
+                  <p class="caption">No matches yet since the stats reset &mdash; play a game
+                  and it'll show up here. See <a href="/players">all players</a>.</p>"""))
+            # Known player, the active filter (window/mode/platform/bots) just
+            # matches nothing: keep the page + filter rail, don't 404.
+            known = bool(store.resolve_player_name(name))
+            if not known and pid:
+                with store._conn(scoped=False) as con:
+                    known = con.execute("SELECT 1 FROM match_player_stats "
+                                        "WHERE primary_id = ? LIMIT 1", (pid,)).fetchone() is not None
+            if known:
+                clear = f"/player/{quote(name, safe='')}" + (f"?pid={quote(pid, safe='')}" if pid else "")
+                return HTMLResponse(_page_wrap(name, f"""
+                  <h1>{html.escape(name)}</h1>
+                  <div class="empty">No matches for this filter.</div>
+                  <p class="caption">Try a wider window or another mode, or
+                  <a href="{html.escape(clear)}">clear filters</a>.</p>"""))
             return HTMLResponse(_not_found_html(name), status_code=404)
         return HTMLResponse(_dashboard_html(d, store=store, name=name,
                                             primary_id=pid or None, is_self=False,
@@ -446,11 +494,80 @@ def make_app(broadcaster: Broadcaster, *, store=None,
     async def match_page(match_id: str):
         if store is None:
             return HTMLResponse("<p>No DB configured</p>")
-        return HTMLResponse(_match_detail_html(store, match_id, self_primary_id, self_name))
+        # _page_wrap(status=...) can't set the HTTP status (it returns a str),
+        # so give the "Match not found" page its real 404 here.
+        with store._conn() as con:
+            exists = con.execute("SELECT 1 FROM matches WHERE id = ?", (match_id,)).fetchone()
+        return HTMLResponse(_match_detail_html(store, match_id, self_primary_id, self_name),
+                            status_code=200 if exists else 404)
 
     @_gated_get("/about")
     async def about_page():
         return HTMLResponse(_about_html())
+
+    async def _form(request: Request) -> dict[str, str]:
+        from urllib.parse import parse_qs
+        raw = (await request.body())[:4096].decode("utf-8", "replace")
+        return {k: v[0] for k, v in parse_qs(raw).items()}
+
+    def _admin_enabled() -> None:
+        if store is None or not _admin_password():
+            raise HTTPException(status_code=404)
+
+    @_gated_get("/admin")
+    async def admin_page(request: Request, saved: int = 0):
+        _admin_enabled()
+        if not _is_admin(request):
+            return HTMLResponse(_admin_page_html(authed=False))
+        return HTMLResponse(_admin_page_html(authed=True, since=store.get_stats_since(),
+                                             saved=bool(saved)))
+
+    @_gated_post("/admin/login")
+    async def admin_login(request: Request):
+        import hmac
+        from fastapi.responses import RedirectResponse
+        _admin_enabled()
+        pw = (await _form(request)).get("pw", "")
+        if not hmac.compare_digest(pw.strip().encode(), _admin_password().encode()):
+            await asyncio.sleep(1.0)  # blunt brute-force throttle
+            return HTMLResponse(_admin_page_html(authed=False, wrong=True), status_code=403)
+        resp = RedirectResponse(url="/admin", status_code=303)
+        secure = (request.headers.get("x-forwarded-proto") or request.url.scheme) == "https"
+        resp.set_cookie(_ADMIN_COOKIE, _admin_token(_admin_password()), max_age=30 * 86400,
+                        httponly=True, samesite="strict", secure=secure, path="/")
+        return resp
+
+    @_gated_post("/admin/logout")
+    async def admin_logout():
+        from fastapi.responses import RedirectResponse
+        resp = RedirectResponse(url="/admin", status_code=303)
+        resp.delete_cookie(_ADMIN_COOKIE, path="/")
+        return resp
+
+    @_gated_post("/admin/stats-since")
+    async def admin_set_stats_since(request: Request):
+        from fastapi.responses import RedirectResponse
+        _admin_enabled()
+        if not _is_admin(request):
+            raise HTTPException(status_code=403)
+        form = await _form(request)
+        mode = form.get("mode", "")
+        now = datetime.now()
+        if mode == "all":
+            ts = None
+        elif mode == "now":
+            ts = now.timestamp()
+        elif mode == "today":
+            ts = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        elif mode == "custom":
+            try:
+                ts = datetime.strptime(form.get("since", ""), "%Y-%m-%dT%H:%M").timestamp()
+            except ValueError:
+                raise HTTPException(status_code=400, detail="bad date")
+        else:
+            raise HTTPException(status_code=400, detail="bad mode")
+        store.set_stats_since(ts)
+        return RedirectResponse(url="/admin?saved=1", status_code=303)
 
     @_gated_get("/download")
     async def download_client(pw: str = ""):
@@ -458,14 +575,16 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         setting CHUMSTATS_DOWNLOAD_PASSWORD + CHUMSTATS_CLIENT_BUNDLE (path to
         the built Chumstats.zip) in the central server's environment; without
         them the page just explains it isn't set up yet."""
+        import hmac
         import os
         expected = os.environ.get("CHUMSTATS_DOWNLOAD_PASSWORD") or ""
         bundle = os.environ.get("CHUMSTATS_CLIENT_BUNDLE") or ""
         ready = bool(expected and bundle and os.path.exists(bundle))
-        if ready and pw and pw == expected:
+        pw_ok = bool(pw) and hmac.compare_digest(pw.encode(), expected.encode())
+        if ready and pw_ok:
             return FileResponse(bundle, filename=os.path.basename(bundle),
                                 media_type="application/octet-stream")
-        return HTMLResponse(_download_page_html(ready=ready, wrong=bool(pw and pw != expected)))
+        return HTMLResponse(_download_page_html(ready=ready, wrong=bool(pw and not pw_ok)))
 
     @_gated_get("/opponents")
     async def opponents_page():
@@ -551,7 +670,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
             window_days=window_days,
         ))
 
-    @_gated_get("/club/{club_name}")
+    @_gated_get("/club/{club_name:path}")
     async def club_detail(club_name: str, include_bots: int = 0,
                            mode: int | None = None, window: str | None = None):
         if store is None:
@@ -585,16 +704,18 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         if store is None or not names:
             return {"players": {}}
         names = names[:16]  # cap: a pre-match scouting card is at most 8 players
+        from .analytics import valid_match_sql
+        valid = valid_match_sql(col="mps.match_id")  # drop corrupt matches
         out: dict[str, dict] = {}
         with store._conn() as con:
             for name in names:
                 if not name:
                     continue
-                last10 = con.execute("""
+                last10 = con.execute(f"""
                     SELECT mps.team_num, m.winner_team_num
                     FROM match_player_stats mps
                     JOIN matches m ON m.id = mps.match_id
-                    WHERE mps.name = ?
+                    WHERE mps.name = ?{valid}
                     ORDER BY m.started_at DESC
                     LIMIT 10
                 """, (name,)).fetchall()
@@ -602,7 +723,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
                     "W" if r["team_num"] == r["winner_team_num"] else "L"
                     for r in last10
                 )
-                career = con.execute("""
+                career = con.execute(f"""
                     SELECT COUNT(*) AS n,
                            SUM(CASE WHEN mps.team_num = m.winner_team_num THEN 1 ELSE 0 END) AS wins,
                            AVG(mps.goals)   AS g,
@@ -613,7 +734,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
                            MIN(mps.platform) AS platform
                     FROM match_player_stats mps
                     JOIN matches m ON m.id = mps.match_id
-                    WHERE mps.name = ?
+                    WHERE mps.name = ?{valid}
                 """, (name,)).fetchone()
                 if not career or not career["n"]:
                     out[name] = {"form": "", "matches": 0}
@@ -736,10 +857,13 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         if _bad:
             raise HTTPException(status_code=422,
                                 detail=f"rejected match {payload.match_id}: {_bad}")
+        from .store import UploadConflict
         try:
             result = store.upsert_uploaded_match(
                 payload.model_dump(), owner_primary_id=user["primary_id"],
             )
+        except UploadConflict as e:
+            raise HTTPException(status_code=409, detail=str(e))
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception:
@@ -892,6 +1016,10 @@ def _radar_svg(values: list[tuple[str, float, float]], *,
 #   - goal speed per scorer (GoalScored.GoalSpeed)
 #   - crossbar hits per player (CrossbarHit.BallLastTouch.Player.Name)
 #   - goal locations (GoalScored.ImpactLocation) for the mini-pitch map
+#   - fastest goal per scorer (max GoalScored.GoalSpeed) and hardest hit per
+#     player (max BallHit.Ball.PostHitSpeed, solo contacts only: a hit that
+#     lists two players can't be credited to one). Maxima, so the goal-replay
+#     echoes of the same hit/goal can't inflate them.
 #
 # Computed on-demand to keep the schema stable.
 
@@ -904,7 +1032,8 @@ _SPECIAL_EVENTS = (
 def _empty_derived() -> dict:
     return {
         "demos_given": 0, "demos_received": 0,
-        "goal_count": 0, "goal_speed_sum": 0.0,
+        "goal_count": 0, "goal_speed_sum": 0.0, "goal_speed_max": 0.0,
+        "hit_speed_max": 0.0,
         "crossbar_hits": 0, "highlights": 0,
         **{f"n_{e.lower()}": 0 for e in _SPECIAL_EVENTS},
     }
@@ -915,54 +1044,25 @@ def _empty_derived() -> dict:
 # StatfeedEvent.EventName values (plus a handful of synthesized kinds like
 # "Goal" from GoalScored). If a key isn't here we render no icon and fall
 # back to the text label, which all rows already include.
-# Soft competitive-RL benchmarks. Numbers approximate Champion-to-GC tier
-# play (the band where mechanics start to dominate) - they're meant as
-# orientation, not targets. Labels must match the row labels rendered in
-# `_compare_page_html` exactly.
-_PRO_BENCHMARKS: dict[str, str] = {
-    "Win rate":                   "55-60%",
-    "MVP rate":                   "18%",
-    "Shooting %":                 "30%",
-    "Score / touch":              "1.5",
-    "Goal participation":         "65%",
-    "Avg goal speed (kph)":       "85",
-    "Demos delivered (total)":    "--",
-    "Demos received (total)":     "--",
-    "Demos delivered / match":    "1.5",
-    "Demos received / match":     "1.0",
-    "Demo K/D":                   "1.5",
-    "Crossbar hits":              "--",
-    "Goals":                      "0.9 / match",
-    "Assists":                    "0.7 / match",
-    "Saves":                      "1.2 / match",
-    "Shots":                      "3.0 / match",
-    "Demos":                      "1.5 / match",
-    "Score":                      "450 / match",
-    "Touches":                    "30 / match",
-    "Supersonic %":               "35%",
-    "Time in air %":              "20%",
-    "Time on wall %":              "6%",
-    "Time on ground %":            "55%",
-    "Avg speed":                   "1400",
-    "Boost used":                  "1400 / match",
-    "Time near-empty %":           "8%",
-    "Time at 100 boost %":         "5%",
-    "BPM (boost used per minute)": "400",
-    "Defensive third %":           "30%",
-    "Neutral third %":             "45%",
-    "Offensive third %":           "25%",
-    # Highlights are aspirational; not really expected per-match.
-    "Epic saves":      "--",
-    "Aerial goals":    "--",
-    "Bicycle hits":    "--",
-    "Flip resets":     "--",
-    "Hat tricks":      "--",
-    "Long goals":      "--",
-    "Backwards goals": "--",
-    "Saviors":         "--",
-    "Low fives":       "--",
-    "Total highlights":"--",
-}
+class _NotTracked(str):
+    """A stat the live feed cannot give for this player. Rendered as
+    "not tracked" with the reason on hover, never as 0 or a dash."""
+
+
+NT_MOVEMENT = _NotTracked(
+    "Not tracked: the game only sends car movement and boost for the player "
+    "recording and their teammates, so opponents have none.")
+
+
+def _nt_html(reason: str) -> str:
+    return (f'<span class="nt" title="{html.escape(reason)}" tabindex="0">'
+            f'not tracked</span>')
+
+
+def _movement_tracked(r: dict) -> bool:
+    """True when at least one match tracked this player's car for nearly the
+    whole game (see analytics.COVERAGE_MIN) and there is ~33 s of it."""
+    return bool(r.get("tracked_matches")) and (r.get("ticks") or 0) >= 1000
 
 
 _RL_ICON_FOR_EVENT: dict[str, str] = {
@@ -1157,6 +1257,29 @@ def _rl_icon_html(event_key: str, *, size: int = 18, alt: str | None = None) -> 
             f'width="{size}" height="{size}" loading="lazy" />')
 
 
+_MVP_DERIVED_TIP = ("Derived: the scoreboard had no MVP flag for this match, so it comes "
+                    "from the game's MVP announcement or, failing that, the top scorer on "
+                    "the winning team (Rocket League's own rule)")
+
+
+def _is_derived_mvp(row) -> bool:
+    try:
+        return bool(row["mvp_derived"])
+    except (KeyError, IndexError):
+        return False
+
+
+def _mvp_chip_html(row, style: str = "") -> str:
+    """MVP chip for a player row; derived MVPs read 'MVP*' with an explanation."""
+    if not row["is_mvp"]:
+        return ""
+    st = f" style='{style}'" if style else ""
+    if _is_derived_mvp(row):
+        return (f" <span class='chip mvp mvp-derived'{st} "
+                f"title=\"{_MVP_DERIVED_TIP}\">MVP*</span>")
+    return f" <span class='chip mvp'{st}>MVP</span>"
+
+
 def _mvp_callout_html(players, viewer_pid: str | None, viewer_name: str | None) -> str:
     """Compact MVP banner for the hero. Calls the player out by name (with a
     'YOU' chip if the viewer is the MVP), color-coded by team."""
@@ -1180,10 +1303,13 @@ def _mvp_callout_html(players, viewer_pid: str | None, viewer_name: str | None) 
             f'</span>'
         )
     icon = _rl_icon_html("MVP", size=16, alt="")
+    derived = any(_is_derived_mvp(p) for p in mvps)
+    note = (f'<span class="hero-mvp-note" title="{_MVP_DERIVED_TIP}">'
+            f'derived: no MVP flag in the feed</span>') if derived else ""
     return (
         f'<div class="hero-mvp">'
         f'{icon}<span class="hero-mvp-tag">MVP</span>'
-        f'{" ".join(parts)}'
+        f'{" ".join(parts)}{note}'
         f'</div>'
     )
 
@@ -1204,6 +1330,51 @@ def _team_coverage_note(team_players, duration_seconds: float) -> str:
     )
 
 
+def _counted_crossbar_ids(con, scope_sql: str, scope_args) -> set[int]:
+    """raw_events ids of the CrossbarHit events that count as a real post.
+
+    A single ball-on-bar contact emits a BURST of CrossbarHit raw events (~20),
+    and the goal replay re-shows it. Mirrors MatchAggregator's CrossbarHit rule
+    (session.py) so raw-event views agree with the stored matches.crossbar_hits:
+    skip events between GoalReplayStart/GoalReplayEnd, and debounce per
+    last-touch player within 1.0s of GAME clock (ClockUpdatedSeconds — the
+    uploaded raw events share one received_at, so wall time can't be used).
+    `scope_sql` is the match-id list/subquery for `match_id IN (...)`."""
+    rows = con.execute(f"""
+        SELECT id, match_id, event,
+               json_extract(payload, '$.TimeSeconds') AS ts,
+               json_extract(payload, '$.BallLastTouch.Player.Name') AS nm,
+               json_extract(payload, '$.BallLastTouch.Player.TeamNum') AS team
+        FROM raw_events
+        WHERE event IN ('CrossbarHit','GoalReplayStart','GoalReplayEnd','ClockUpdatedSeconds')
+          AND match_id IN ({scope_sql})
+        ORDER BY match_id, id
+    """, list(scope_args)).fetchall()
+    kept: set[int] = set()
+    cur = object()
+    in_replay, clock, last = False, None, {}
+    for r in rows:
+        if r["match_id"] != cur:
+            cur, in_replay, clock, last = r["match_id"], False, None, {}
+        e = r["event"]
+        if e == "GoalReplayStart":
+            in_replay = True
+        elif e == "GoalReplayEnd":
+            in_replay = False
+        elif e == "ClockUpdatedSeconds":
+            if r["ts"] is not None:
+                clock = float(r["ts"])
+        elif not in_replay:  # CrossbarHit outside a goal replay
+            key = r["nm"] or (f"t{r['team']}" if r["team"] is not None else "?")
+            prev = last.get(key)
+            if clock is not None and prev is not None and abs(clock - prev) < 1.0:
+                continue  # same contact still lingering on the bar
+            if clock is not None:
+                last[key] = clock
+            kept.add(r["id"])
+    return kept
+
+
 def _derive_match_extras(store, match_id: str) -> dict[str, dict]:
     """Walk raw_events for a single match. Returns:
        result[player_name] = {derived stats dict}
@@ -1214,10 +1385,11 @@ def _derive_match_extras(store, match_id: str) -> dict[str, dict]:
     goal_locations: list[dict] = []
     with store._conn() as con:
         rows = con.execute(
-            "SELECT event, payload FROM raw_events WHERE match_id = ? AND "
-            "event IN ('GoalScored','CrossbarHit','StatfeedEvent')",
+            "SELECT id, event, payload FROM raw_events WHERE match_id = ? AND "
+            "event IN ('GoalScored','CrossbarHit','StatfeedEvent','BallHit')",
             (match_id,),
         ).fetchall()
+        counted_posts = _counted_crossbar_ids(con, "?", [match_id])
     for r in rows:
         try:
             d = _json.loads(r["payload"])
@@ -1228,7 +1400,9 @@ def _derive_match_extras(store, match_id: str) -> dict[str, dict]:
             scorer = (d.get("Scorer") or {}).get("Name") or ""
             if scorer:
                 out[scorer]["goal_count"] += 1
-                out[scorer]["goal_speed_sum"] += float(d.get("GoalSpeed") or 0)
+                gs = float(d.get("GoalSpeed") or 0)
+                out[scorer]["goal_speed_sum"] += gs
+                out[scorer]["goal_speed_max"] = max(out[scorer]["goal_speed_max"], gs)
             loc = d.get("ImpactLocation") or {}
             # Skip envelopes without a scorer (the API sometimes emits a
             # follow-up GoalScored with Scorer=null right after the real one,
@@ -1242,7 +1416,16 @@ def _derive_match_extras(store, match_id: str) -> dict[str, dict]:
                     "scorer_team": (d.get("Scorer") or {}).get("TeamNum"),
                     "assister": (d.get("Assister") or {}).get("Name") or "",
                 })
+        elif e == "BallHit":
+            hitters = d.get("Players") or []
+            if len(hitters) == 1:
+                who = hitters[0].get("Name") or ""
+                if who:
+                    hs = float((d.get("Ball") or {}).get("PostHitSpeed") or 0)
+                    out[who]["hit_speed_max"] = max(out[who]["hit_speed_max"], hs)
         elif e == "CrossbarHit":
+            if r["id"] not in counted_posts:
+                continue  # burst repeat / goal-replay echo of one post
             who = ((d.get("BallLastTouch") or {}).get("Player") or {}).get("Name") or ""
             if who:
                 out[who]["crossbar_hits"] += 1
@@ -1291,10 +1474,19 @@ def _lifetime_derived(store, name: str | None, match_ids: set | None = None) -> 
             totals["goal_participation_num"] += (row["goals"] or 0) + (row["assists"] or 0)
             totals["goal_participation_den"] += row["team_goals"] or 0
         rows = con.execute(f"""
-            SELECT event, payload FROM raw_events
+            SELECT id, event, payload FROM raw_events
             WHERE event IN ('GoalScored','CrossbarHit','StatfeedEvent')
               AND match_id IN ({scope_sql})
         """, scope_args).fetchall()
+        counted_posts = _counted_crossbar_ids(con, scope_sql, scope_args)
+        # Hardest hit: max post-hit ball speed over this player's solo contacts.
+        hit_max = con.execute(f"""
+            SELECT MAX(json_extract(payload, '$.Ball.PostHitSpeed')) FROM raw_events
+            WHERE event = 'BallHit' AND match_id IN ({scope_sql})
+              AND json_array_length(payload, '$.Players') = 1
+              AND json_extract(payload, '$.Players[0].Name') = ?
+        """, [*scope_args, name]).fetchone()[0]
+        totals["hit_speed_max"] = float(hit_max or 0)
     for r in rows:
         try:
             d = _json.loads(r["payload"])
@@ -1305,8 +1497,12 @@ def _lifetime_derived(store, name: str | None, match_ids: set | None = None) -> 
             scorer = (d.get("Scorer") or {}).get("Name") or ""
             if scorer == name:
                 totals["goal_count"] += 1
-                totals["goal_speed_sum"] += float(d.get("GoalSpeed") or 0)
+                gs = float(d.get("GoalSpeed") or 0)
+                totals["goal_speed_sum"] += gs
+                totals["goal_speed_max"] = max(totals["goal_speed_max"], gs)
         elif e == "CrossbarHit":
+            if r["id"] not in counted_posts:
+                continue  # burst repeat / goal-replay echo of one post
             who = ((d.get("BallLastTouch") or {}).get("Player") or {}).get("Name") or ""
             if who == name:
                 totals["crossbar_hits"] += 1
@@ -1321,6 +1517,34 @@ def _lifetime_derived(store, name: str | None, match_ids: set | None = None) -> 
                 totals[f"n_{ev.lower()}"] += 1
                 totals["highlights"] += 1
     return totals
+
+
+# The kickoff scramble: the first touch after the ball is placed (tagged
+# is_kickoff) and the 50/50 hits right after it, all within a few metres of
+# the centre spot. Measured 11/23 on 237 matches: ~990 touches land within
+# 700 uu of centre inside 1 s of the kickoff touch, against ~30 in the next
+# half second. Left in, they swamp a career touch map.
+KICKOFF_SCRAMBLE_S = 1.0
+KICKOFF_SCRAMBLE_UU = 700.0
+
+
+def _drop_kickoff_scramble(ball_track: list) -> list:
+    out, k_t = [], None
+    for bh in ball_track:
+        # The overtime kickoff follows no goal, so the playback never tags it;
+        # a touch of a resting ball on the centre spot can only be a kickoff.
+        # A tagged first touch far from the spot (recording joined mid-match)
+        # is ordinary play and stays.
+        d = math.hypot(bh.get("x", 0), bh.get("y", 0))
+        if ((bh.get("is_kickoff") and d < KICKOFF_SCRAMBLE_UU)
+                or (d < 160 and (bh.get("z") or 0) <= 130)):
+            k_t = bh.get("t", 0)
+            continue
+        if (k_t is not None and bh.get("t", 0) - k_t <= KICKOFF_SCRAMBLE_S
+                and math.hypot(bh.get("x", 0), bh.get("y", 0)) < KICKOFF_SCRAMBLE_UU):
+            continue
+        out.append(bh)
+    return out
 
 
 def _lifetime_touch_data(store, name: str | None, match_ids: set | None = None) -> dict:
@@ -1372,46 +1596,39 @@ def _lifetime_touch_data(store, name: str | None, match_ids: set | None = None) 
         }
         if not team_by_match:
             return empty
-        # Limit raw event scan to BallHits from this player's (in-scope) matches.
-        rows = con.execute(f"""
-            SELECT match_id, payload FROM raw_events
-            WHERE event = 'BallHit'
-              AND match_id IN (SELECT match_id FROM match_player_stats WHERE name = ?{team_filter})
-        """, base_args).fetchall()
-
+    # Touches come from the same per-match playback track as the match page
+    # (11/23): goal-replay re-broadcasts are dropped there and kickoff first
+    # touches are tagged. Reading raw BallHits here counted the replays and the
+    # whole kickoff scramble, which drew a hot spot beside the centre spot and
+    # skewed the thirds.
     touches: list[dict] = []
     thirds = {"def": 0, "neu": 0, "off": 0}
     seen_matches: set[str] = set()
-    for r in rows:
-        try:
-            d = _json.loads(r["payload"])
-        except Exception:
+    for mid, team in team_by_match.items():
+        team = team if team in (0, 1) else 0
+        pb = _cached_playback(store, mid)
+        if not pb:
             continue
-        players_arr = d.get("Players") or []
-        # Credit the touch only to the actual toucher (Players[0]), matching the
-        # per-match path. The old `any(name in Players)` over-credited a teammate's
-        # hit to this player.
-        if (players_arr[0].get("Name") if players_arr else "") != name:
-            continue
-        loc = (d.get("Ball") or {}).get("Location") or {}
-        x = float(loc.get("X") or 0)
-        y = float(loc.get("Y") or 0)
-        team = team_by_match.get(r["match_id"], 0)
-        sx, sy = project(x, y)
-        touches.append({
-            "x": x, "y": y, "sx": sx, "sy": sy,
-            "player": name, "team": team, "t": 0,
-        })
-        seen_matches.add(r["match_id"])
-        # Defensive-third sign: Team 0 defends +Y, so signed_y = y * (+1 if team 0
-        # else -1) gives a defensive-positive value.
-        signed_y = y * (1 if team == 0 else -1)
-        if signed_y > 1707:
-            thirds["def"] += 1
-        elif signed_y < -1707:
-            thirds["off"] += 1
-        else:
-            thirds["neu"] += 1
+        for bh in _drop_kickoff_scramble(pb.get("ball_track") or []):
+            if bh.get("player") != name:
+                continue
+            x, y = float(bh.get("x") or 0), float(bh.get("y") or 0)
+            sx, sy = project(x, y)
+            touches.append({
+                "x": x, "y": y, "sx": sx, "sy": sy,
+                "player": name, "team": team, "t": bh.get("t", 0),
+            })
+            seen_matches.add(mid)
+            # Defensive-third sign: Team 0 (Blue) defends -Y (its goals land at
+            # +Y, checked against GoalScored impacts 10/24), so signed_y = y *
+            # (-1 if team 0 else +1) gives a defensive-positive value.
+            signed_y = y * (-1 if team == 0 else 1)
+            if signed_y > 1707:
+                thirds["def"] += 1
+            elif signed_y < -1707:
+                thirds["off"] += 1
+            else:
+                thirds["neu"] += 1
 
     return {
         "ball_track": touches,
@@ -1423,95 +1640,294 @@ def _lifetime_touch_data(store, name: str | None, match_ids: set | None = None) 
     }
 
 
-def _lifetime_shot_data(store, name: str | None, match_ids: set | None = None) -> dict:
-    """Aggregate where the player SCORES FROM: the scorer's last ball-touch
-    before each of their goals (the shot), across every match. Derived live from
-    raw_events (BallHit + GoalScored) — the touch immediately before a goal is
-    the shot, and replay/kickoff touches arrive after it, so stream order alone
-    locates it (no stored backfill needed). Returns a playback-shaped dict so it
-    plugs straight into `_ball_heatmap_svg`.
+_PLAYBACK_CACHE: dict[tuple, dict] = {}
 
-    Pass `match_ids` to scope the map to a specific set of matches (e.g. the
-    compare page's last-N sample window); None = full history."""
-    import json as _json
-    rl_len, rl_wid = 10240, 8192
-    vb_w, vb_h = 880, 380
-    pitch_w, pitch_h = 800, 320
-    pad_x, pad_y = (vb_w - pitch_w) / 2, (vb_h - pitch_h) / 2
 
-    def project(rx: float, ry: float) -> tuple[float, float]:
-        ry = max(min(ry, rl_len / 2 + 280), -(rl_len / 2 + 280))
-        rx = max(min(rx, rl_wid / 2 + 280), -(rl_wid / 2 + 280))
-        px = pad_x + ((ry + rl_len / 2) / rl_len) * pitch_w
-        py = pad_y + ((rx + rl_wid / 2) / rl_wid) * pitch_h
-        return round(px, 1), round(py, 1)
-
-    empty = {
-        "ball_track": [],
-        "svg": {"vb_w": vb_w, "vb_h": vb_h, "pitch_w": pitch_w,
-                "pitch_h": pitch_h, "pad_x": pad_x, "pad_y": pad_y},
-        "shots": 0,
-        "matches_with_goals": 0,
-    }
-    if not store or not name:
-        return empty
-    if match_ids is not None and not match_ids:
-        return empty
-
-    scope_filter = ""
-    base_args: list = [name]
-    if match_ids is not None:
-        ph = ",".join("?" * len(match_ids))
-        scope_filter = f" AND match_id IN ({ph})"
-        base_args = [name, *match_ids]
+def _cached_playback(store, match_id: str) -> dict | None:
+    """_build_playback_data for one match, cached on (db, match, last raw id) so
+    lifetime maps don't re-parse unchanged matches on every page view."""
     with store._conn() as con:
-        team_by_match = {
-            r["match_id"]: r["team_num"]
-            for r in con.execute(
-                f"SELECT match_id, team_num FROM match_player_stats WHERE name = ?{scope_filter}",
-                base_args)
-        }
-        if not team_by_match:
-            return empty
-        rows = con.execute(f"""
-            SELECT match_id, event, payload FROM raw_events
-            WHERE event IN ('BallHit', 'GoalScored')
-              AND match_id IN (SELECT DISTINCT match_id FROM match_player_stats WHERE name = ?{scope_filter})
-            ORDER BY match_id, received_at, id
-        """, base_args).fetchall()
+        m = con.execute("SELECT started_at, team0_name, team1_name FROM matches WHERE id = ?",
+                        (match_id,)).fetchone()
+        if not m:
+            return None
+        last_id = con.execute("SELECT MAX(id) FROM raw_events WHERE match_id = ?",
+                              (match_id,)).fetchone()[0]
+        ex = con.execute("SELECT duration_seconds FROM match_extras WHERE match_id = ?",
+                         (match_id,)).fetchone()
+    key = (getattr(store, "db_path", ""), match_id, last_id)
+    pb = _PLAYBACK_CACHE.get(key)
+    if pb is None:
+        pb = _build_playback_data(store, match_id, m["started_at"], m["team0_name"],
+                                  m["team1_name"], ex["duration_seconds"] if ex else 0)
+        if len(_PLAYBACK_CACHE) > 2000:
+            _PLAYBACK_CACHE.clear()
+        _PLAYBACK_CACHE[key] = pb
+    return pb
 
-    shots: list[dict] = []
-    seen_matches: set[str] = set()
-    cur_match = None
-    last_xy: tuple[float, float] | None = None  # player's most recent touch this match
+
+def _lifetime_spot_data(store, name: str | None, match_ids: set | None, kind: str) -> dict:
+    """Where a player's SHOTS (kind="shots": each shot on goal at the shooter's
+    last touch) or GOALS (kind="goals": where the ball crossed the line) were,
+    across their matches. Built from the same per-match playback data as the
+    match page, so the numbers agree. Positions are rotated so the player
+    always attacks right. Returns a playback-shaped dict."""
+    svg = {"vb_w": 880, "vb_h": 380, "pitch_w": 800, "pitch_h": 320,
+           "pad_x": 40.0, "pad_y": 30.0}
+    out = {"ball_track": [], "svg": svg, "count": 0, "matches": 0,
+           # legacy keys used by callers
+           "shots": 0, "matches_with_goals": 0}
+    if not store or not name or (match_ids is not None and not match_ids):
+        return out
+    with store._conn() as con:
+        q = "SELECT match_id, team_num FROM match_player_stats WHERE name = ?"
+        rows = con.execute(q, (name,)).fetchall()
+    cx = svg["pad_x"] + svg["pitch_w"] / 2
+    cy = svg["pad_y"] + svg["pitch_h"] / 2
+    seen = set()
     for r in rows:
-        if r["match_id"] != cur_match:
-            cur_match = r["match_id"]
-            last_xy = None
-        try:
-            d = _json.loads(r["payload"])
-        except Exception:
+        mid = r["match_id"]
+        if match_ids is not None and mid not in match_ids:
             continue
-        if r["event"] == "BallHit":
-            if any((pp.get("Name") or "") == name for pp in (d.get("Players") or [])):
-                loc = (d.get("Ball") or {}).get("Location") or {}
-                last_xy = (float(loc.get("X") or 0), float(loc.get("Y") or 0))
-        elif (d.get("Scorer") or {}).get("Name") == name and last_xy is not None:
-            x, y = last_xy
-            sx, sy = project(x, y)
-            shots.append({
-                "x": x, "y": y, "sx": sx, "sy": sy,
-                "player": name, "team": team_by_match.get(r["match_id"], 0), "t": 0,
-            })
-            seen_matches.add(r["match_id"])
+        pb = _cached_playback(store, mid)
+        if not pb:
+            continue
+        if kind == "goals":
+            mine = [g for g in pb.get("goals") or []
+                    if g["scorer"] == name and g.get("impact_ok") and g.get("team") in (0, 1)]
+            for pt in _goal_face_points(mine):
+                out["ball_track"].append({"gx": pt["gx"], "z": pt["z"], "team": None,
+                                          "tip": f'{pt.get("speed") or 0:.0f} km/h'})
+                seen.add(mid)
+            continue
+        pts = [dict(sh) for sh in pb.get("shots") or [] if sh["player"] == name]
+        for pt in pts:
+            if pt.get("team") == 1:  # rotate so this player attacks right
+                pt["sx"], pt["sy"] = 2 * cx - pt["sx"], 2 * cy - pt["sy"]
+            pt["team"] = 0
+            out["ball_track"].append(pt)
+            seen.add(mid)
+    out["count"] = out["shots"] = len(out["ball_track"])
+    out["matches"] = out["matches_with_goals"] = len(seen)
+    return out
 
-    return {
-        "ball_track": shots,
-        "svg": {"vb_w": vb_w, "vb_h": vb_h, "pitch_w": pitch_w,
-                "pitch_h": pitch_h, "pad_x": pad_x, "pad_y": pad_y},
-        "shots": len(shots),
-        "matches_with_goals": len(seen_matches),
-    }
+
+def _lifetime_shot_data(store, name: str | None, match_ids: set | None = None) -> dict:
+    return _lifetime_spot_data(store, name, match_ids, "shots")
+
+
+def _lifetime_goal_data(store, name: str | None, match_ids: set | None = None) -> dict:
+    d = _lifetime_spot_data(store, name, match_ids, "goals")
+    d["kind"] = "goals"
+    return d
+
+
+def _spot_map_svg(data: dict, *, compact: bool = False) -> str:
+    """Discrete markers (no density blur) for small counts like goals/shots."""
+    pts = data.get("ball_track") or []
+    if not pts:
+        return ""
+    if data.get("kind") == "goals":
+        return _goal_face_svg(pts, "", numbered=False)
+    svg = data["svg"]
+    r = 5 if compact else 7
+    dots = "".join(
+        f'<circle cx="{p["sx"]:.1f}" cy="{p["sy"]:.1f}" r="{r}" fill="var(--accent)" '
+        f'fill-opacity="0.8" stroke="var(--card)" stroke-width="1.5"/>' for p in pts)
+    cls = "hm-pitch hm-pitch-compact" if compact else "hm-pitch"
+    return (f'<svg viewBox="0 0 {svg["vb_w"]} {svg["vb_h"]}" class="{cls}" '
+            f'xmlns="http://www.w3.org/2000/svg">{_pitch_frame_svg(svg)}{dots}</svg>')
+
+
+def _last_touch(ball_track: list, player: str, t: float, window: float):
+    """The player's own last ball touch at or before game time t, within
+    `window` seconds, or None."""
+    for bh in reversed(ball_track):
+        if bh["t"] > t:
+            continue
+        if t - bh["t"] > window:
+            return None
+        if bh["player"] == player:
+            return bh
+    return None
+
+
+def _match_spatial(pb: dict, name: str, team) -> dict:
+    """One player's map marks in one match, flipped so they attack right.
+    See fieldmap.py for what each kind means."""
+    from . import fieldmap as fm
+    bt = [bh for bh in (pb.get("ball_track") or [])]
+    out = {k: [] for k, _, _ in fm.KINDS if k != "touches"}
+    for g in pb.get("goals") or []:
+        if g.get("scorer") != name:
+            continue
+        bh = _last_touch(bt, name, g["t"], 3.0)
+        if not bh:
+            continue
+        sx, sy = fm.flip(bh["sx"], bh["sy"], team)
+        mark = {"sx": sx, "sy": sy, "ex": None, "ey": None,
+                "tip": f'Goal, {g.get("speed") or 0:.0f} km/h'}
+        if g.get("impact_ok"):
+            mark["ex"], mark["ey"] = fm.flip(g["isx"], g["isy"], team)
+        out["goals"].append(mark)
+    for sh in pb.get("shots") or []:
+        if sh.get("player") == name:
+            sx, sy = fm.flip(sh["sx"], sh["sy"], team)
+            out["shots"].append({"sx": sx, "sy": sy, "tip": "Shot on goal"})
+    for ev in pb.get("events") or []:
+        if ev.get("player") != name:
+            continue
+        kind, window = None, 0.0
+        if ev.get("kind") == "assist":
+            kind, window = "assists", 10.0
+        elif ev.get("event") in ("Save", "EpicSave"):
+            kind, window = "saves", 2.0
+        if not kind:
+            continue
+        bh = _last_touch(bt, name, ev["t"], window)
+        if bh:
+            sx, sy = fm.flip(bh["sx"], bh["sy"], team)
+            out[kind].append({"sx": sx, "sy": sy, "tip": ev.get("label") or ""})
+    # Kickoff scramble touches are neither the start nor the end of a pass
+    # (11/23: 70 of 747 career passes fanned out from the centre spot).
+    play = {id(x) for x in _drop_kickoff_scramble(bt)}
+    for a, b in zip(bt, bt[1:]):
+        if a.get("player") != name or not b.get("player") or b["player"] == name:
+            continue
+        if id(a) not in play or id(b) not in play:
+            continue
+        if b.get("team") != a.get("team") or b.get("is_kickoff"):
+            continue
+        if not (0 <= b["t"] - a["t"] <= fm.PASS_WINDOW):
+            continue
+        if math.hypot(b["x"] - a["x"], b["y"] - a["y"]) < fm.PASS_MIN_UU:
+            continue
+        sx, sy = fm.flip(a["sx"], a["sy"], team)
+        ex, ey = fm.flip(b["sx"], b["sy"], team)
+        out["passes"].append({"sx": sx, "sy": sy, "ex": ex, "ey": ey,
+                              "tip": f'Pass to {b["player"]}'})
+    return out
+
+
+def _lifetime_maps(store, names, match_ids: set | None = None) -> dict:
+    """Map marks for one player (or a club: several names) across their
+    matches, flipped so each always attacks right. `match_ids` limits the
+    scope (Compare's last-N window)."""
+    from . import fieldmap as fm
+    if isinstance(names, str):
+        names = [names]
+    out = {"touches": [], "thirds": {"def": 0, "neu": 0, "off": 0},
+           "matches": 0, **{k: [] for k, _, _ in fm.KINDS if k != "touches"}}
+    if not store or not names or (match_ids is not None and not match_ids):
+        return out
+    seen = set()
+    for nm in names:
+        if not nm:
+            continue
+        td = _lifetime_touch_data(store, nm, match_ids)
+        for bh in td.get("ball_track") or []:
+            sx, sy = fm.flip(bh["sx"], bh["sy"], bh.get("team"))
+            out["touches"].append({"sx": sx, "sy": sy})
+        for k, v in (td.get("thirds") or {}).items():
+            out["thirds"][k] += v
+        with store._conn() as con:
+            rows = con.execute(
+                "SELECT match_id, team_num FROM match_player_stats WHERE name = ?",
+                (nm,)).fetchall()
+        for r in rows:
+            mid = r["match_id"]
+            if match_ids is not None and mid not in match_ids:
+                continue
+            pb = _cached_playback(store, mid)
+            if not pb:
+                continue
+            seen.add(mid)
+            sp = _match_spatial(pb, nm, r["team_num"])
+            for k, v in sp.items():
+                out[k].extend(v)
+    out["matches"] = len(seen)
+    return out
+
+
+def _map_body_html(kind: str, data: dict, *, compact: bool, key: str) -> str:
+    """One map (pitch + header + caption + legend) of one kind."""
+    from . import fieldmap as fm
+    unit = {k: u for k, _, u in fm.KINDS}[kind]
+    pts = data.get(kind) or []
+    n = len(pts)
+    if not n:
+        return (f'<div class="fm-map">{fm.head_html()}'
+                f'<div class="fm-empty">No {unit} in this sample.</div></div>')
+    extra = ""
+    if kind == "touches":
+        # Thermal ramp (cool -> hot) in both themes: his ask 11/23, heat maps in
+        # heat colours like the first version, not the single-blue ramp.
+        img = _heat_png_data_uri(pts, fm.GEOM, None, compact)
+        box = (f'x="{fm.PAD_X}" y="{fm.PAD_Y}" width="{fm.PITCH_W}" '
+               f'height="{fm.PITCH_H}" preserveAspectRatio="none"')
+        inner = f'<image href="{img}" {box}/>'
+        th = data.get("thirds") or {}
+        tot = sum(th.values()) or 1
+        legend = fm.LEGENDS["touches"]
+        extra = ('<div class="fm-thirds">'
+                 f'<span>Own third <b class="tnum">{th.get("def", 0) / tot * 100:.0f}%</b></span>'
+                 f'<span>Middle <b class="tnum">{th.get("neu", 0) / tot * 100:.0f}%</b></span>'
+                 f'<span>Their third <b class="tnum">{th.get("off", 0) / tot * 100:.0f}%</b></span>'
+                 '</div>')
+    elif kind == "goals":
+        inner, legend = fm.goals_svg(pts), fm.LEGENDS["goals"]
+    elif kind == "passes":
+        inner, legend = fm.arrows_svg(pts), fm.LEGENDS["passes"]
+    else:
+        inner, legend = fm.dots_svg(pts), fm.LEGENDS[kind]
+    cap = f'{n:,} {unit if n != 1 else unit.rstrip("s").replace("passe", "pass")}'
+    return (f'<div class="fm-map">{fm.head_html()}{fm.svg(inner, compact=compact)}{extra}'
+            f'<div class="fm-foot"><span class="fm-count tnum">{cap}</span>'
+            f'{fm.legend_html(legend)}</div></div>')
+
+
+def _maps_block(entries: list, *, title: str, key: str, scope_label: str = "") -> str:
+    """The shared Maps card: a kind switch (Touches, Goals, Shots, Passes,
+    Assists, Saves; kinds the feed cannot place shown as not tracked) over one
+    map per entry. entries = [(label or "", data from _lifetime_maps)]."""
+    from . import fieldmap as fm
+    if not any(any(d.get(k) for k, _, _ in fm.KINDS) for _, d in entries if d):
+        return ""
+    multi = len(entries) > 1
+    btns = "".join(
+        f'<button type="button" class="fm-btn{" active" if i == 0 else ""}" data-k="{k}">{lbl}</button>'
+        for i, (k, lbl, _) in enumerate(fm.KINDS))
+    nts = ", ".join(
+        f'<span class="nt" title="{html.escape(why)}" tabindex="0">{lbl}</span>'
+        for lbl, why in fm.NOT_TRACKED)
+    cols = []
+    for label, data in entries:
+        head = (f'<div class="fm-who" title="{html.escape(label)}">{html.escape(label)}</div>'
+                if multi else "")
+        if not data:
+            cols.append(f'<div class="fm-col">{head}<div class="fm-empty">No data yet.</div></div>')
+            continue
+        bodies = "".join(
+            f'<div class="fm-kind" data-k="{k}"{"" if i == 0 else " hidden"}>'
+            f'{_map_body_html(k, data, compact=multi, key=f"{key}-{k}")}</div>'
+            for i, (k, _, _) in enumerate(fm.KINDS))
+        cols.append(f'<div class="fm-col">{head}{bodies}</div>')
+    js = ("<script>(function(){var c=document.getElementById('" + key + "');if(!c)return;"
+          "c.querySelectorAll('button.fm-btn').forEach(function(b){b.addEventListener('click',function(){"
+          "var k=b.dataset.k;c.querySelectorAll('button.fm-btn').forEach(function(x){x.classList.toggle('active',x===b);});"
+          "c.querySelectorAll('.fm-kind').forEach(function(e){e.hidden=e.dataset.k!==k;});});});})();</script>")
+    scope = f' <span class="fm-scope">{html.escape(scope_label)}</span>' if scope_label else ""
+    return f"""
+      <div class="card fm-card" id="{key}">
+        <div class="fm-top">
+          <div class="section-title" style="margin:0"><span>{html.escape(title)}{scope}</span></div>
+          <div class="seg fm-seg" role="group" aria-label="Map type">{btns}</div>
+        </div>
+        <div class="fm-note"><span>{fm.FLIP_NOTE}</span><span class="fm-nts">Not tracked: {nts}</span></div>
+        <div class="fm-grid{' fm-grid-multi' if multi else ''}">{"".join(cols)}</div>
+        {js}
+      </div>
+    """
 
 
 def _recent_form_html(store, primary_id: str | None, name: str | None,
@@ -1589,57 +2005,22 @@ def _player_ball_section_html(store, name: str | None) -> str:
     bpm_html = (f'<li><b>{bpm:.0f}</b> <span>BPM (lifetime avg)</span></li>'
                 if bpm is not None else "")
 
-    name_slug = "".join(ch if ch.isalnum() else "_" for ch in name)
-    heatmap = _ball_heatmap_svg(td, key=f"player-{name_slug}")
-
-    touch_card = f"""
+    maps = _maps_block([("", _lifetime_maps(store, name))], title="Maps",
+                       key="player-maps", scope_label="lifetime")
+    stats = f"""
       <div class="card insights-card">
-        <div class="section-title">
-          <span>Where they touch the ball (lifetime)</span>
-          <span class="dim" style="text-transform:none;letter-spacing:0">
-            Every BallHit this player has been on across
-            {td['matches_with_touches']} stored match{'' if td['matches_with_touches'] == 1 else 'es'},
-            rotated so they always attack &#8594; (right). Brighter = more touches.
-            Kickoff first-touches (always dead-centre) are excluded so they don't
-            skew the map.
-          </span>
-        </div>
-        <div class="insights-heatmap">
-          <div class="hm-wrap">{heatmap}</div>
-        </div>
-        <ul class="rc-stat-line" style="margin-top:14px">
-          <li><b>{touches}</b> <span>total touches</span></li>
-          <li><b>{touches_per_match:.1f}</b> <span>per match</span></li>
+        <div class="section-title"><span>Ball contacts (lifetime)</span></div>
+        <ul class="rc-stat-line" style="margin-top:6px">
+          <li><b>{touches}</b> <span>ball contacts mapped</span></li>
+          <li><b>{touches_per_match:.1f}</b> <span>mapped per match</span></li>
           {bpm_html}
-          <li><b>{def_pct:.0f}%</b> <span>defensive third</span></li>
-          <li><b>{neu_pct:.0f}%</b> <span>neutral</span></li>
-          <li><b>{off_pct:.0f}%</b> <span>offensive third</span></li>
+          <li><b>{def_pct:.0f}%</b> <span>own third</span></li>
+          <li><b>{neu_pct:.0f}%</b> <span>middle third</span></li>
+          <li><b>{off_pct:.0f}%</b> <span>their third</span></li>
         </ul>
       </div>
     """
-
-    # Shot map: where this player's goals were actually struck from (their last
-    # touch before each goal), not the goal-line crossing. Reliable for all.
-    sd = _lifetime_shot_data(store, name)
-    shot_card = ""
-    if sd["shots"]:
-        shotmap = _ball_heatmap_svg(sd, key=f"shots-{name_slug}", exclude_center=False, legend_label="goals")
-        shot_card = f"""
-      <div class="card insights-card">
-        <div class="section-title">
-          <span>Where they score from</span>
-          <span class="dim" style="text-transform:none;letter-spacing:0">
-            Shot location of {sd['shots']} goal{'' if sd['shots'] == 1 else 's'} across
-            {sd['matches_with_goals']} match{'' if sd['matches_with_goals'] == 1 else 'es'},
-            rotated so they always attack &#8594; (right). Brighter = scored more from there.
-          </span>
-        </div>
-        <div class="insights-heatmap">
-          <div class="hm-wrap">{shotmap}</div>
-        </div>
-      </div>
-    """
-    return touch_card + shot_card
+    return maps + stats
 
 
 def _radar_block_for_player(store, primary_id: str | None, name: str | None,
@@ -1838,7 +2219,7 @@ def _match_mvp_lookup(store, match_ids: list[str]) -> dict[str, dict]:
     placeholders = ",".join("?" * len(match_ids))
     with store._conn() as con:
         for r in con.execute(
-            f"SELECT match_id, name, team_num, is_bot FROM match_player_stats "
+            f"SELECT match_id, name, team_num, is_bot, mvp_derived FROM match_player_stats "
             f"WHERE is_mvp = 1 AND match_id IN ({placeholders})",
             tuple(match_ids),
         ):
@@ -1846,6 +2227,7 @@ def _match_mvp_lookup(store, match_ids: list[str]) -> dict[str, dict]:
             # team-num=0 wins arbitrarily; that's fine for display.
             out.setdefault(r["match_id"], {
                 "name": r["name"], "team_num": r["team_num"], "is_bot": bool(r["is_bot"]),
+                "derived": bool(r["mvp_derived"]),
             })
     return out
 
@@ -1865,8 +2247,9 @@ def _mvp_cell_html(mvp: dict | None, *, viewer_is_mvp: bool = False) -> str:
     you = ''  # neutral all-players view — no "you" framing
     icon = _rl_icon_html("MVP", size=14, alt="")
     return (
-        f'<span class="mvp-cell {team_cls}" title="MVP of this match">'
-        f'{icon}{name_html}{you}</span>'
+        f'<span class="mvp-cell {team_cls}" title="'
+        f'{_MVP_DERIVED_TIP if mvp.get("derived") else "MVP of this match"}">'
+        f'{icon}{name_html}{"*" if mvp.get("derived") else ""}{you}</span>'
     )
 
 
@@ -2011,6 +2394,12 @@ def _players_directory_html(store, self_primary_id: str | None = None,
     # independent of the bot filter — a bad upload shouldn't inflate any total.
     from .analytics import valid_match_sql
     inner_clauses.append(valid_match_sql(lead=""))
+    if not include_bots:
+        # Same match-level predicate as the profile/history pages: drop any
+        # match that had a bot in it, not just the bot players themselves —
+        # otherwise humans' counts include bot games the profile excludes.
+        inner_clauses.append("NOT EXISTS (SELECT 1 FROM match_player_stats x "
+                             "WHERE x.match_id = m.id AND x.is_bot = 1)")
     inner_where = (" WHERE " + " AND ".join(inner_clauses)) if inner_clauses else ""
 
     sql = f"""
@@ -2079,7 +2468,7 @@ def _players_directory_html(store, self_primary_id: str | None = None,
             <td><a class="player-link" href="{href}">{html.escape(r["name"])}</a> {tag}</td>
             <td class="plat-cell" title="{html.escape(r["platform"] or '')}">{_platform_icon_html(r["platform"], size=15)}</td>
             <td class="num tnum">{r["n"]}</td>
-            <td class="num tnum" style="white-space:nowrap"><b>{wins}</b><span class="dim">-{r["n"] - wins}</span> <span class="dim">({winpct:.0f}%)</span></td>
+            <td class="num tnum" style="white-space:nowrap"><b>{wins}</b><span class="dim">-{r["n"] - wins}</span> <span class="dim wl-pct">({winpct:.0f}%)</span></td>
             {_stat_cols_td(r)}
           </tr>
         """
@@ -2114,7 +2503,7 @@ def _players_directory_html(store, self_primary_id: str | None = None,
       <h1>All players</h1>
       <p class="caption">Every player from any recorded match. Click a name to see their full stats.</p>
       {sort_toolbar}
-      <section class="tscroll">
+      <section class="tscroll players-wrap">
         <table class="players-table">
           <thead><tr>
             <th class="num rank">#</th>
@@ -2175,17 +2564,25 @@ def _all_matches_html(store, *, include_bots=True, mode_filter=None,
                        "WHERE op.match_id=m.id AND op.platform LIKE '%' || ? || '%')")
         args.append(platform_filter)
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    order = ("(m.team0_score + m.team1_score) DESC, m.started_at DESC"
-             if sort == "goals" else "m.started_at DESC")
+    # Match-level sorts. "best" (wins first) needs a player's perspective, so
+    # with no subject it falls back to most recent.
+    order = {
+        "goals": "(m.team0_score + m.team1_score) DESC, m.started_at DESC",
+        "score": "(SELECT COALESCE(SUM(s.score), 0) FROM match_player_stats s "
+                 "WHERE s.match_id = m.id) DESC, m.started_at DESC",
+        "saves": "(SELECT COALESCE(SUM(s.saves), 0) FROM match_player_stats s "
+                 "WHERE s.match_id = m.id) DESC, m.started_at DESC",
+    }.get(sort, "m.started_at DESC")
     with store._conn() as con:
         rows = con.execute(
             f"SELECT m.id, m.started_at, m.arena, m.team0_score, m.team1_score, "
             f"m.winner_team_num, {ts_sql} AS team_size FROM matches m{where} "
             f"ORDER BY {order} LIMIT 2000", tuple(args)).fetchall()
         mvp_map = {}
-        for mr in con.execute("SELECT match_id, name, primary_id, team_num, is_bot "
+        for mr in con.execute("SELECT match_id, name, primary_id, team_num, is_bot, "
+                              "mvp_derived AS derived "
                               "FROM match_player_stats WHERE is_mvp=1"):
-            mvp_map.setdefault(mr["match_id"], mr)
+            mvp_map.setdefault(mr["match_id"], dict(mr))
     body_rows = []
     for r in rows:
         ts_iso = datetime.fromtimestamp(r["started_at"]).isoformat() if r["started_at"] else ""
@@ -2329,6 +2726,13 @@ def _history_page_html(store, primary_id, name, *,
         s = sort if sort_ is ... else sort_
         b = include_bots if bots_ is ... else bots_
         parts = []
+        # Keep the subject + window/platform so a per-player history's chips
+        # don't fall back to the all-matches view.
+        if primary_id: parts.append(f"pid={quote(str(primary_id), safe='')}")
+        elif name: parts.append(f"name={quote(str(name), safe='')}")
+        win = {1: "today", 7: "7d", 30: "30d"}.get(window_days or 0)
+        if win: parts.append(f"window={win}")
+        if platform_filter: parts.append(f"platform={quote(str(platform_filter), safe='')}")
         if m is not None: parts.append(f"mode={m}")
         if s and s != "recent": parts.append(f"sort={s}")
         if b: parts.append("include_bots=1")
@@ -2505,7 +2909,7 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
         for p in team_players:
             is_viewer = (viewer_pid and p["primary_id"] == viewer_pid and p["name"] == viewer_name) or \
                         (viewer_name and p["name"] == viewer_name and not viewer_pid)
-            mvp = " <span class='chip mvp'>MVP</span>" if p["is_mvp"] else ""
+            mvp = _mvp_chip_html(p)
             bot = " <span class='chip bot'>BOT</span>" if p["is_bot"] else ""
             you = ""  # neutral all-players view — no "you" framing
             href = f"/player/{quote(p['name'], safe='')}"
@@ -2519,18 +2923,18 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
             # stats (where you are on the field, boost usage, speed) move into
             # the per-player section below the table.
             meta_line = f'<div class="meta-line"><span>{html.escape(platform or "Unknown platform")}</span></div>'
-            touches_cell = f"<td class='num tnum'>{p['touches'] or 0}</td>" if "touches" in p.keys() else "<td></td>"
+            touches_cell = f"<td class='num tnum' data-label='Touches'>{p['touches'] or 0}</td>" if "touches" in p.keys() else "<td></td>"
             rows.append(f"""
               <tr>
                 <td class="player-cell">{name_link}{you}{bot}{meta_line}</td>
-                <td class="num tnum"><b>{p['score']}</b></td>
-                <td class="num tnum">{p['goals']}</td>
-                <td class="num tnum">{p['assists']}</td>
-                <td class="num tnum">{p['saves']}</td>
-                <td class="num tnum">{p['shots']}</td>
-                <td class="num tnum">{p['demos']}</td>
+                <td class="num tnum" data-label="Score"><b>{p['score']}</b></td>
+                <td class="num tnum" data-label="Goals">{p['goals']}</td>
+                <td class="num tnum" data-label="Assists">{p['assists']}</td>
+                <td class="num tnum" data-label="Saves">{p['saves']}</td>
+                <td class="num tnum" data-label="Shots">{p['shots']}</td>
+                <td class="num tnum" data-label="Demos">{p['demos']}</td>
                 {touches_cell}
-                <td>{mvp}</td>
+                <td class="mvp-td">{mvp}</td>
               </tr>
             """)
 
@@ -2560,15 +2964,15 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
               <tbody>
                 {"".join(rows)}
                 <tr class="total-row">
-                  <td>Team total</td>
-                  <td class="num tnum">{t_score}</td>
-                  <td class="num tnum">{t_goals}</td>
-                  <td class="num tnum">{t_assists}</td>
-                  <td class="num tnum">{t_saves}</td>
-                  <td class="num tnum">{t_shots}</td>
-                  <td class="num tnum">{t_demos}</td>
-                  <td class="num tnum">{t_touches}</td>
-                  <td></td>
+                  <td class="player-cell">Team total</td>
+                  <td class="num tnum" data-label="Score">{t_score}</td>
+                  <td class="num tnum" data-label="Goals">{t_goals}</td>
+                  <td class="num tnum" data-label="Assists">{t_assists}</td>
+                  <td class="num tnum" data-label="Saves">{t_saves}</td>
+                  <td class="num tnum" data-label="Shots">{t_shots}</td>
+                  <td class="num tnum" data-label="Demos">{t_demos}</td>
+                  <td class="num tnum" data-label="Touches">{t_touches}</td>
+                  <td class="mvp-td"></td>
                 </tr>
               </tbody>
             </table>
@@ -2580,7 +2984,7 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
         team_class = "team-blue" if p["team_num"] == 0 else "team-orng"
         color = "var(--team-blue)" if p["team_num"] == 0 else "var(--team-orng)"
         marker = ""  # neutral all-players view — no "you" framing
-        mvp = " <span class='chip mvp' style='margin-left:6px'>MVP</span>" if p["is_mvp"] else ""
+        mvp = _mvp_chip_html(p, "margin-left:6px")
         bot = " <span class='chip bot' style='margin-left:6px'>BOT</span>" if p["is_bot"] else ""
         slug = "".join(ch if ch.isalnum() else "_" for ch in (p["name"] or "")) or "p"
         href = f"/player/{quote(p['name'], safe='')}"
@@ -2600,9 +3004,11 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
             # position classification (so g+a+w can fall short of ticks_total and
             # read e.g. 68/0/10 = 78%). Normalise to their own sum so the three
             # always read as shares of classified position time and total 100%.
-            pos_ticks = ((p["ticks_on_ground"] or 0) + (p["ticks_in_air"] or 0)
-                         + (p["ticks_on_wall"] or 0)) or 1
-            air = (p["ticks_in_air"] or 0) / pos_ticks * 100
+            # (When air wasn't recorded at all -- newer game builds omit false
+            # flags -- use all sampled ticks so ground isn't inflated.)
+            pos_ticks = (((p["ticks_on_ground"] or 0) + (p["ticks_in_air"] or 0)
+                          + (p["ticks_on_wall"] or 0)) if p["ticks_in_air"] else ticks) or 1
+            air = ((p["ticks_in_air"] / pos_ticks * 100) if p["ticks_in_air"] else None)
             wall = (p["ticks_on_wall"] or 0) / pos_ticks * 100
             ground = (p["ticks_on_ground"] or 0) / pos_ticks * 100
             avg_sp = p["speed_sum"] / ticks
@@ -2613,7 +3019,7 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
             # Stacked bar visualisations - same data as before but visual.
             pos_bar = _stacked_bar([
                 ("Ground", ground, "#3b82f6"),
-                ("Air",    air,    "#a78bfa"),
+                ("Air",    air or 0, "#a78bfa"),
                 ("Wall",   wall,   "#fb923c"),
             ])
             speed_bar = _stacked_bar([
@@ -2632,7 +3038,7 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
                 {pos_bar}
                 <ul class="rc-stat-line">
                   <li><b>{ground:.0f}%</b> <span>ground</span></li>
-                  <li><b>{air:.0f}%</b> <span>air</span></li>
+                  <li><b>{(f"{air:.0f}%" if air is not None else "&mdash;")}</b> <span>air</span></li>
                   <li><b>{wall:.0f}%</b> <span>wall</span></li>
                 </ul>
               </div>
@@ -2675,7 +3081,7 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
         my_team_total = team_touches.get(p["team_num"], 0) or 1
         touch_share = my_touches / my_team_total * 100
         # Defensive/neutral/offensive thirds from this player's BallHit Y.
-        defensive_y_sign = 1 if p["team_num"] == 0 else -1  # +Y defended by Blue
+        defensive_y_sign = -1 if p["team_num"] == 0 else 1  # Blue defends -Y
         def_n = neu_n = off_n = 0
         for bh in playback_data["ball_track"]:
             if bh["player"] != p["name"]:
@@ -2851,7 +3257,7 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
         my_touches = p["touches"] or 0
         team_tot = sum((q["touches"] or 0) for q in all_pl
                        if q["team_num"] == p["team_num"]) or 1
-        dsign = 1 if p["team_num"] == 0 else -1
+        dsign = -1 if p["team_num"] == 0 else 1  # Blue defends -Y
         dn = nn = on = 0
         for bh in playback_data["ball_track"]:
             if bh["player"] != p["name"]:
@@ -2868,16 +3274,25 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
         contrib = (p["goals"] or 0) + (p["assists"] or 0)
         d = {
             "name": p["name"], "team": p["team_num"], "is_bot": p["is_bot"], "is_mvp": p["is_mvp"],
+            "mvp_derived": _is_derived_mvp(p),
             "touches": my_touches, "touch_share": my_touches / team_tot * 100,
             "def": dn / tt * 100, "neu": nn / tt * 100, "off": on / tt * 100,
             "demos_taken": ext["demos_received"], "crossbars": ext["crossbar_hits"],
+            "epic_saves": ext["n_epicsave"],
+            "hit_max": ext["hit_speed_max"] or None,
+            "goal_max": ext["goal_speed_max"] or None,
             "gp": (contrib / my_tg * 100) if my_tg else 0,
             "bpm": None, "boost_used": None, "zero": None, "full": None,
             "avg_sp": None, "sup": None, "ground": None, "air": None, "wall": None,
         }
         if has_mov:
-            pos = ((p["ticks_on_ground"] or 0) + (p["ticks_in_air"] or 0)
-                   + (p["ticks_on_wall"] or 0)) or 1
+            # In-air is only counted when the game sends bOnGround/bOnWall as
+            # explicit false; newer game builds omit false fields, so a 0 air
+            # count means "not recorded" (dash), and ground/wall are then shares
+            # of all sampled ticks instead of being normalised to ground+wall
+            # (which read ~94% ground with air silently missing).
+            pos = (((p["ticks_on_ground"] or 0) + (p["ticks_in_air"] or 0)
+                    + (p["ticks_on_wall"] or 0)) if p["ticks_in_air"] else ticks) or 1
             d.update(
                 boost_used=p["boost_used"] or 0,
                 bpm=((p["boost_used"] or 0) / (duration / 60.0)) if duration > 0 else 0,
@@ -2886,9 +3301,12 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
                 avg_sp=(p["speed_sum"] or 0) / ticks,
                 sup=(p["ticks_supersonic"] or 0) / ticks * 100,
                 ground=(p["ticks_on_ground"] or 0) / pos * 100,
-                air=(p["ticks_in_air"] or 0) / pos * 100,
+                air=((p["ticks_in_air"] / pos * 100) if p["ticks_in_air"] else None),
                 wall=(p["ticks_on_wall"] or 0) / pos * 100,
             )
+        else:
+            for k in ("bpm", "boost_used", "zero", "full", "avg_sp", "sup", "ground", "air", "wall"):
+                d[k] = NT_MOVEMENT
         return d
 
     _adv_rows = [_adv(p) for p in all_pl]
@@ -2899,26 +3317,35 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
         head = "".join(f'<th class="num">{h}</th>' for h, _, _ in cols)
         def _cell(r, k, fmt):
             v = r.get(k)
+            if isinstance(v, _NotTracked):
+                return f'<td class="num">{_nt_html(v)}</td>'
             return '<td class="num dim">&mdash;</td>' if v is None else f'<td class="num tnum">{fmt(v)}</td>'
+        def _cell_l(r, h, k, fmt):
+            return _cell(r, k, fmt).replace("<td ", f'<td data-label="{h}" ', 1)
         def _row(r):
             tc = "team-blue" if r["team"] == 0 else "team-orng"
             nm = html.escape(r["name"] or "")
             link = (f"<span class='player-link' style='color:var(--text-faint)'>{nm}</span>"
                     if r["is_bot"] else
                     f"<a class='player-link' href='/player/{quote(r['name'], safe='')}'>{nm}</a>")
-            mvp = " <span class='chip mvp'>MVP</span>" if r["is_mvp"] else ""
+            mvp = _mvp_chip_html(r)
             return (f'<tr class="{tc}"><td class="player-cell"><span class="bs-sw"></span>'
-                    f'{link}{mvp}</td>{"".join(_cell(r, k, f) for _, k, f in cols)}</tr>')
+                    f'{link}{mvp}</td>{"".join(_cell_l(r, h, k, f) for h, k, f in cols)}</tr>')
         return (f'<div class="bs-card"><div class="bs-title">{title}'
                 f'<span class="dim">{sub}</span></div>'
                 f'<div class="tscroll"><table class="bs-table"><thead><tr><th>Player</th>{head}</tr></thead>'
                 f'<tbody>{"".join(_row(r) for r in _adv_rows)}</tbody></table></div></div>')
 
     box_involve = _bs_table(
-        "Involvement &amp; positioning", "touches, ball-share, field thirds, combat",
+        "Involvement &amp; positioning", "touches, ball-share, field thirds",
         [("Touches", "touches", _num), ("Share", "touch_share", _pct),
          ("Def", "def", _pct), ("Neu", "neu", _pct), ("Off", "off", _pct),
-         ("Demos", "demos_taken", _num), ("Bars", "crossbars", _num), ("Goal%", "gp", _pct)])
+         ("Goal%", "gp", _pct)])
+    box_hits = _bs_table(
+        "Hits &amp; combat", "speeds in km/h",
+        [("Hardest hit", "hit_max", _num), ("Fastest goal", "goal_max", _num),
+         ("Epic saves", "epic_saves", _num), ("Demos taken", "demos_taken", _num),
+         ("Posts", "crossbars", _num)])
     box_boost = _bs_table(
         "Boost &amp; movement", "needs spectator coverage &middot; &mdash; = unavailable",
         [("BPM", "bpm", _num), ("Boost", "boost_used", _num),
@@ -2938,7 +3365,7 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
                  f'<span class="dim">kickoffs excluded</span></div>'
                  f'<div class="bs-tmap-grid">{"".join(_tmaps)}</div></div>') if _tmaps else ""
 
-    players_box = box_involve + box_boost + box_tmaps
+    players_box = box_involve + box_hits + box_boost + box_tmaps
 
     # Match-played title: arena + game-clock duration + "Regulation/Overtime"
     # context replaces the hex match GUID, which was meaningless to humans.
@@ -2986,64 +3413,45 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
         </div>
       </header>
 
-      {match_nav}
-
-      <section class="md-pane active" data-pane="overview">
+      <section class="md-section" id="overview">
         <div class="md-rosters">
           {_roster_card(0)}
           {_roster_card(1)}
         </div>
       </section>
 
-      <section class="md-pane" data-pane="timeline">
-        {_match_events_html(playback_data)}
-      </section>
-
-      <section class="md-pane" data-pane="goalmap">
-        {_goal_map_html(playback_data)}
-      </section>
-
-      <section class="md-pane" data-pane="compare">
+      <section class="md-section">
         {_match_compare_html(players, viewer_pid, viewer_name, t0_name, t1_name, playback_data)}
         {_match_insights_html(playback_data, t0_name, t1_name)}
       </section>
 
-      <section class="md-pane" data-pane="kickoff">
+      <section class="md-section md-maps">
+        {_goal_map_html(playback_data)}
+        {_shot_map_html(playback_data)}
+      </section>
+
+      <section class="md-section">
+        {_match_events_html(playback_data)}
+      </section>
+
+      <section class="md-section">
         {_kickoff_card_html(playback_data, players, viewer_pid, viewer_name)}
       </section>
 
-      <section class="md-pane" data-pane="players">
+      <section class="md-section" id="players">
         {players_box}
       </section>
-      <script>
-      (function(){{
-        var nav = document.querySelector('.match-nav'); if(!nav) return;
-        function showPane(name){{
-          document.querySelectorAll('.md-pane').forEach(function(p){{
-            p.classList.toggle('active', p.dataset.pane === name);
-          }});
-          document.querySelectorAll('.mn-chip').forEach(function(c){{
-            if(!c.dataset.pp) c.classList.toggle('active', c.dataset.target === name);
-          }});
-          nav.scrollIntoView({{block:'nearest'}});
-        }}
-        function activatePlayer(id){{
-          document.querySelectorAll('.player-panel').forEach(function(p){{ p.classList.toggle('active', p.id === id); }});
-          document.querySelectorAll('.pp-tab').forEach(function(t){{ t.classList.toggle('active', t.dataset.pp === id); }});
-        }}
-        document.querySelectorAll('.mn-chip').forEach(function(el){{
-          el.addEventListener('click', function(){{
-            if (el.dataset.target) showPane(el.dataset.target);
-            if (el.dataset.pp) activatePlayer(el.dataset.pp);
-          }});
-        }});
-        document.querySelectorAll('.pp-tab').forEach(function(el){{
-          el.addEventListener('click', function(){{ if (el.dataset.pp) activatePlayer(el.dataset.pp); }});
-        }});
-      }})();
-      </script>
     """
     return _page_wrap("Match detail", body, active="history", with_sidebar=False)
+
+
+def _impact_at_attacking_end(team, y: float) -> bool:
+    """Blue (team 0) defends -Y and scores at +Y; Orange scores at -Y."""
+    if team == 0:
+        return y > 0
+    if team == 1:
+        return y < 0
+    return False
 
 
 def _build_playback_data(store, match_id: str, started_at: float,
@@ -3085,13 +3493,53 @@ def _build_playback_data(store, match_id: str, started_at: float,
 
     with store._conn() as con:
         rows = con.execute(
-            "SELECT received_at, event, payload FROM raw_events "
+            "SELECT id, received_at, event, payload FROM raw_events "
             "WHERE match_id = ? AND event IN "
             "  ('BallHit','GoalScored','CrossbarHit','StatfeedEvent','ClockUpdatedSeconds',"
-            "   'ReplayPlaybackStart','ReplayPlaybackEnd','ReplayWillEnd') "
-            "ORDER BY received_at",
+            "   'ReplayPlaybackStart','ReplayPlaybackEnd','ReplayWillEnd',"
+            "   'GoalReplayStart','GoalReplayEnd') "
+            "ORDER BY received_at, id",
             (match_id,),
         ).fetchall()
+        counted_posts = _counted_crossbar_ids(con, "?", [match_id])
+
+    # Uploaded matches arrive as one batch, so every raw event carries the same
+    # received_at and wall-clock offsets are all 0. Every "before this goal"
+    # lookup then finds nothing (the goal map drew each goal at the goal line,
+    # off the pitch). Rebuild a game-time axis from the game clock instead:
+    # t = seconds of play elapsed at that point + a tiny per-event step so the
+    # stored order (row id) is kept within one clock second.
+    row_t: dict[int, float] = {}
+    if len(rows) >= 5 and len({r["received_at"] for r in rows}) <= 3:
+        reg_max = 0.0
+        for r in rows:
+            if r["event"] == "ClockUpdatedSeconds":
+                try:
+                    cd = _json.loads(r["payload"])
+                except Exception:
+                    continue
+                if not cd.get("bOvertime") and cd.get("TimeSeconds") is not None:
+                    reg_max = max(reg_max, float(cd["TimeSeconds"]))
+        reg_len = (round(reg_max / 60) * 60) if reg_max else 300.0
+        elapsed, step = 0.0, 0
+        for r in rows:
+            if r["event"] == "ClockUpdatedSeconds":
+                try:
+                    cd = _json.loads(r["payload"])
+                except Exception:
+                    cd = {}
+                ts_ = cd.get("TimeSeconds")
+                if ts_ is not None:
+                    new_el = (reg_len + float(ts_)) if cd.get("bOvertime") else (reg_len - float(ts_))
+                    if new_el > elapsed:
+                        elapsed, step = new_el, 0
+            step += 1
+            row_t[r["id"]] = elapsed + min(step, 99) * 0.01
+
+    def _t_of(r) -> float:
+        if row_t:
+            return row_t[r["id"]]
+        return max(0.0, r["received_at"] - started_at)
 
     # Build replay intervals first so we can drop any BallHit / ClockUpdate
     # events that fired during a goal-replay. RL re-broadcasts ball motion
@@ -3100,16 +3548,17 @@ def _build_playback_data(store, match_id: str, started_at: float,
     replay_intervals: list[tuple[float, float]] = []
     _pending_replay_start: float | None = None
     for r in rows:
-        t = max(0.0, r["received_at"] - started_at)
-        if r["event"] == "ReplayPlaybackStart":
+        t = _t_of(r)
+        if r["event"] in ("ReplayPlaybackStart", "GoalReplayStart"):
             _pending_replay_start = t
-        elif r["event"] == "ReplayPlaybackEnd" and _pending_replay_start is not None:
+        elif (r["event"] in ("ReplayPlaybackEnd", "GoalReplayEnd")
+              and _pending_replay_start is not None):
             replay_intervals.append((_pending_replay_start, t))
             _pending_replay_start = None
     # If the recording ended mid-replay, close the last interval at the
     # final event time so we still suppress its noise.
     if _pending_replay_start is not None and rows:
-        last_t = max(0.0, rows[-1]["received_at"] - started_at)
+        last_t = _t_of(rows[-1])
         replay_intervals.append((_pending_replay_start, last_t))
 
     def in_replay(t: float) -> bool:
@@ -3145,7 +3594,7 @@ def _build_playback_data(store, match_id: str, started_at: float,
     kickoff_pending = True
 
     for r in rows:
-        t = max(0.0, r["received_at"] - started_at)
+        t = _t_of(r)
         try:
             d = _json.loads(r["payload"])
         except Exception:
@@ -3187,33 +3636,52 @@ def _build_playback_data(store, match_id: str, started_at: float,
         elif e == "GoalScored":
             scorer = d.get("Scorer") or {}
             name = scorer.get("Name") or ""
+            imp = d.get("ImpactLocation") or {}
+            ix, iy = float(imp.get("X") or 0), float(imp.get("Y") or 0)
+            iz = float(imp.get("Z") or 0)
             if not name:
-                continue  # duplicate envelope after the real goal
+                # The scorer-less GoalScored that fires during the goal replay
+                # carries the TRUE impact point of the goal just scored; the
+                # live envelope's ImpactLocation lags one goal behind (verified
+                # on 10/24 data: it repeats the previous replay's point, often
+                # at the wrong end). Use the replay's point when it is at the
+                # scoring team's end.
+                if goals_raw and not goals_raw[-1].get("_replay_impact"):
+                    g = goals_raw[-1]
+                    if _impact_at_attacking_end(g["team"], iy):
+                        g["ix"], g["iy"], g["iz"] = ix, iy, iz
+                        g["isx"], g["isy"] = project(ix, iy)
+                        g["_replay_impact"] = True
+                        g["_event"]["sx"], g["_event"]["sy"] = g["isx"], g["isy"]
+                continue
             # Play restarts with a kickoff after every goal.
             kickoff_pending = True
             team = scorer.get("TeamNum")
             assister = (d.get("Assister") or {}).get("Name") or ""
-            imp = d.get("ImpactLocation") or {}
-            ix, iy = float(imp.get("X") or 0), float(imp.get("Y") or 0)
             isx, isy = project(ix, iy)
             speed = round(float(d.get("GoalSpeed") or 0), 0)
+            ev = {
+                "t": round(t, 2), "kind": "goal", "team": team,
+                "label": "Goal", "player": name,
+                "assister": assister, "speed": speed,
+                "sx": isx, "sy": isy,
+                "event": "Goal",
+            }
             goals_raw.append({
                 "t": round(t, 2),
                 "scorer": name,
                 "team": team,
                 "speed": speed,
                 "assister": assister,
+                "ix": ix, "iy": iy, "iz": iz,
                 "isx": isx, "isy": isy,
+                "_event": ev,
             })
-            events.append({
-                "t": round(t, 2), "kind": "goal", "team": team,
-                "label": "Goal", "player": name,
-                "assister": assister, "speed": speed,
-                "sx": isx, "sy": isy,
-                "event": "Goal",
-            })
+            events.append(ev)
 
         elif e == "CrossbarHit":
+            if r["id"] not in counted_posts:
+                continue  # one post emits a burst of ~20 CrossbarHit events
             blt = (d.get("BallLastTouch") or {}).get("Player") or {}
             loc = d.get("BallLocation") or {}
             sx, sy = project(float(loc.get("X") or 0), float(loc.get("Y") or 0))
@@ -3252,6 +3720,12 @@ def _build_playback_data(store, match_id: str, started_at: float,
             if d.get("bOvertime"):
                 ts = -ts  # negative so we know it's OT
             clock_map.append([round(t, 2), ts])
+
+    # Impact points that still sit at the wrong end (no replay was watched and
+    # the live envelope's point was stale) are not trusted for the goal map.
+    for g in goals_raw:
+        g.pop("_event", None)
+        g["impact_ok"] = bool(g.pop("_replay_impact", False)) or _impact_at_attacking_end(g["team"], g["iy"])
 
     # Build pre-goal chains: last 3 BallHits before each goal.
     for g in goals_raw:
@@ -3339,6 +3813,25 @@ def _build_playback_data(store, match_id: str, started_at: float,
         if ev_key and ev_key in _RL_ICON_FOR_EVENT:
             ev["icon"] = f"/static/icons/{_q(_RL_ICON_FOR_EVENT[ev_key])}"
 
+    # Shot map: a "Shot on goal" statfeed event has no position, so place each
+    # one at the shooter's own last ball touch before it (same player, within
+    # SHOT_LOOKBACK seconds). Shots without such a touch are left off the map.
+    SHOT_LOOKBACK = 3.0
+    shots: list[dict] = []
+    for ev in events:
+        if ev.get("kind") != "shot":
+            continue
+        for idx in reversed(bh_by_t):
+            bh = ball_track[idx]
+            if bh["t"] > ev["t"]:
+                continue
+            if ev["t"] - bh["t"] > SHOT_LOOKBACK:
+                break
+            if bh["player"] == ev.get("player"):
+                shots.append({"sx": bh["sx"], "sy": bh["sy"], "x": bh["x"], "y": bh["y"],
+                              "player": bh["player"], "team": bh["team"], "t": bh["t"]})
+                break
+
     # If the duration we were given is junk (rare), fall back to the last
     # event time we recorded.
     if not duration_seconds or duration_seconds < 10:
@@ -3359,6 +3852,8 @@ def _build_playback_data(store, match_id: str, started_at: float,
         "ball_track": ball_track,
         "events": events,
         "goals": goals_raw,
+        "shots": shots,
+        "shot_events": sum(1 for ev in events if ev.get("kind") == "shot"),
         "clock_map": clock_map,
     }
 
@@ -3407,88 +3902,171 @@ def _match_compare_html(players, viewer_pid, viewer_name,
         f'<td class="num tnum">{u}</td><td class="num tnum">{t}</td></tr>'
         for lbl, u, t in rows
     )
+    # Touch %: one row per player (name, bar, % of all match touches), from the
+    # game's own touch counter -- the same number as the box score and the
+    # team "Touch share" row above. Names wrap, never truncate. Bars are
+    # scaled to the match leader so short shares stay readable.
     pp = ""
     if total:
-        def share(pl):
-            return " ".join(
-                f'<span class="cmp-pp">{html.escape(p["name"] or "")} '
-                f'{round((p["touches"] or 0) / total * 100)}%</span>'
-                for p in sorted(pl, key=lambda p: -(p["touches"] or 0))
-            )
-        pp = (f'<div class="cmp-touch"><div class="cmp-pp-title">Touch %</div>'
-              f'<div class="cmp-pp-row {us_cls}">{share(up)}</div>'
-              f'<div class="cmp-pp-row {them_cls}">{share(tp)}</div></div>')
+        ordered = (sorted(up, key=lambda p: -(p["touches"] or 0))
+                   + sorted(tp, key=lambda p: -(p["touches"] or 0)))
+        top = max((p["touches"] or 0) for p in ordered) or 1
+        items = []
+        for p in ordered:
+            n = p["touches"] or 0
+            pct = n / total * 100
+            tcls = "team-blue" if p["team_num"] == 0 else "team-orng"
+            items.append(
+                f'<li class="tp-row {tcls}">'
+                f'<span class="tp-name">{html.escape(p["name"] or "")}</span>'
+                f'<span class="tp-bar"><span class="tp-fill" style="width:{n / top * 100:.1f}%"></span></span>'
+                f'<span class="tp-val tnum">{pct:.0f}%<span class="tp-n"> &middot; {n}</span></span>'
+                f'</li>')
+        pp = (f'<div class="cmp-col"><div class="cmp-sub">Touch %</div>'
+              f'<ul class="tp-list">{"".join(items)}</ul></div>')
     return f"""
       <section id="compare" class="card mn-target">
         <div class="section-title"><span>Team comparison</span></div>
-        <table class="cmp-table">
-          <thead><tr><th></th>
-            <th class="num {us_cls}">{us_label}</th>
-            <th class="num {them_cls}">{them_label}</th></tr></thead>
-          <tbody>{body_rows}</tbody>
-        </table>
-        {pp}
+        <div class="cmp-grid">
+          <div class="cmp-col">
+            <table class="cmp-table">
+              <thead><tr><th></th>
+                <th class="num {us_cls}">{us_label}</th>
+                <th class="num {them_cls}">{them_label}</th></tr></thead>
+              <tbody>{body_rows}</tbody>
+            </table>
+          </div>
+          {pp}
+        </div>
       </section>
     """
 
 
-def _goal_map_html(playback: dict) -> str:
-    """Standalone goal-location map: where each goal was struck from (the
-    scorer's last touch), with the build-up traced back through the chain.
-    Reuses the shared pitch primitives (.pb-field/.pb-midline). This used to
-    live inside the now-removed ball-replay widget's 'Goals' mode."""
-    goals = playback.get("goals") or []
-    if not goals:
-        return ""
-    svg = playback["svg"]
+def _pitch_frame_svg(svg: dict) -> str:
+    """Pitch outline, halfway line, centre circle and both nets."""
     vb_w, vb_h = svg["vb_w"], svg["vb_h"]
     pad_x, pad_y = svg["pad_x"], svg["pad_y"]
     pitch_w, pitch_h = svg["pitch_w"], svg["pitch_h"]
-    layers = []
-    for gi, g in enumerate(goals):
-        chain = g.get("chain") or []
-        if not chain:
-            continue
-        color = "var(--team-blue)" if g.get("team") == 0 else "var(--team-orng)"
-        shot = chain[-2] if len(chain) >= 2 else chain[-1]  # scorer's last touch
-        tip = f'Goal {gi + 1}: {g.get("scorer") or "?"}'
-        if g.get("assister"):
-            tip += f'  (assist: {g["assister"]})'
-        if g.get("speed"):
-            tip += f'  ·  {g["speed"]} km/h'
-        pts = " ".join(f'{p["sx"]:.1f},{p["sy"]:.1f}' for p in chain)
-        layers.append(
-            f'<g class="gm-goal"><title>{html.escape(tip)}</title>'
-            f'<polyline points="{pts}" fill="none" stroke="{color}" '
-            f'stroke-width="2" stroke-dasharray="3 3" stroke-linecap="round" '
-            f'stroke-linejoin="round" stroke-opacity="0.55" />'
-            f'<circle cx="{shot["sx"]:.1f}" cy="{shot["sy"]:.1f}" r="7.5" '
-            f'fill="{color}" stroke="var(--card)" stroke-width="2" />'
-            f'<text x="{shot["sx"]:.1f}" y="{shot["sy"]:.1f}" dy="3.4" '
-            f'text-anchor="middle" fill="var(--card)" font-size="9" font-weight="800" '
-            f'style="font-family: JetBrains Mono, monospace">{gi + 1}</text>'
-            f'</g>'
-        )
-    if not layers:
-        return ""
-    pitch = (
-        f'<svg viewBox="0 0 {vb_w} {vb_h}" class="hm-pitch" xmlns="http://www.w3.org/2000/svg">'
+    return (
         f'<rect class="pb-field" x="{pad_x:.1f}" y="{pad_y:.1f}" width="{pitch_w}" height="{pitch_h}" />'
         f'<line class="pb-midline" x1="{vb_w/2:.1f}" y1="{pad_y:.1f}" '
         f'x2="{vb_w/2:.1f}" y2="{pad_y + pitch_h:.1f}" />'
         f'<circle class="pb-midcircle" cx="{vb_w/2:.1f}" cy="{vb_h/2:.1f}" r="48" fill="none" />'
-        f'{"".join(layers)}'
-        f'</svg>'
+        f'<rect class="pb-net pb-net-blue" x="{pad_x - 10:.1f}" '
+        f'y="{pad_y + pitch_h/2 - 60:.1f}" width="10" height="120" />'
+        f'<rect class="pb-net pb-net-orng" x="{pad_x + pitch_w:.1f}" '
+        f'y="{pad_y + pitch_h/2 - 60:.1f}" width="10" height="120" />'
     )
+
+
+_GOAL_HALF_W = 893.0   # half the goal mouth width (uu)
+_GOAL_H = 642.0        # goal height (uu)
+
+
+def _goal_face_svg(points: list, title: str = "", numbered: bool = True) -> str:
+    """Front view of one goal mouth, as the shooter sees it: each point has
+    gx (sideways, uu, + = shooter's right) and z (height, uu), team and n."""
+    W, H = 320, 150
+    gx0, gx1, gz0, gz1 = 30, 290, 132, 26   # net box in svg units
+    def px(gx):
+        gx = max(min(gx, _GOAL_HALF_W * 1.15), -_GOAL_HALF_W * 1.15)
+        return (gx0 + gx1) / 2 + gx / _GOAL_HALF_W * (gx1 - gx0) / 2
+    def pz(z):
+        z = max(min(z, _GOAL_H * 1.1), 0)
+        return gz0 - z / _GOAL_H * (gz0 - gz1)
+    marks = []
+    for p_ in points:
+        color = "var(--team-blue)" if p_.get("team") == 0 else (
+            "var(--team-orng)" if p_.get("team") == 1 else "var(--accent)")
+        cx, cy = px(p_["gx"]), pz(p_["z"])
+        label = (f'<text x="{cx:.1f}" y="{cy:.1f}" dy="3.4" text-anchor="middle" '
+                 f'fill="var(--card)" font-size="9" font-weight="800" '
+                 f'style="font-family: JetBrains Mono, monospace">{p_["n"]}</text>'
+                 if numbered and p_.get("n") else "")
+        marks.append(f'<g><title>{html.escape(p_.get("tip") or "")}</title>'
+                     f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="8" fill="{color}" '
+                     f'stroke="var(--card)" stroke-width="2"/>{label}</g>')
+    cap = (f'<text x="{W/2}" y="14" text-anchor="middle" font-size="11" font-weight="700" '
+           f'fill="var(--text-dim)">{html.escape(title)}</text>') if title else ""
+    return (f'<svg viewBox="0 0 {W} {H}" class="goal-face" xmlns="http://www.w3.org/2000/svg">'
+            f'{cap}'
+            f'<rect x="{gx0}" y="{gz1}" width="{gx1 - gx0}" height="{gz0 - gz1}" '
+            f'fill="var(--card-2)" stroke="var(--text-faint)" stroke-width="3"/>'
+            f'<line x1="10" y1="{gz0}" x2="{W - 10}" y2="{gz0}" stroke="var(--border-strong)" stroke-width="2"/>'
+            f'{"".join(marks)}</svg>')
+
+
+def _goal_face_points(goals: list, *, attacker_view: bool = True) -> list:
+    """Map goal impact points to goal-face coordinates as the scorer sees the
+    net: Blue attacks +Y (shooter's right = -X), Orange attacks -Y (right = +X)."""
+    # RL world axes are left-handed (Z up): facing +Y, +X is on your LEFT.
+    out = []
+    for g in goals:
+        sign = -1 if g.get("team") == 0 else 1
+        out.append({**g, "gx": g["ix"] * sign, "z": g.get("iz") or 0})
+    return out
+
+
+def _goal_map_html(playback: dict) -> str:
+    """Match goal map on the shared field component, as played (Blue attacks
+    right): each goal numbered at the scorer's last touch, a line to where it
+    crossed the line, team-coloured. Shots and touches are never drawn here."""
+    from . import fieldmap as fm
+    goals = playback.get("goals") or []
+    if not goals:
+        return ""
+    bt = playback.get("ball_track") or []
+    items, marks = [], []
+    for gi, g in enumerate(goals):
+        tcls = "team-blue" if g.get("team") == 0 else "team-orng"
+        meta = []
+        if g.get("speed"):
+            meta.append(f'{g["speed"]:.0f} km/h')
+        if g.get("assister"):
+            meta.append(f'assist {html.escape(g["assister"])}')
+        items.append(
+            f'<li class="gm-item {tcls}"><span class="gm-num tnum">{gi + 1}</span>'
+            f'<b>{html.escape(g.get("scorer") or "?")}</b>'
+            f'<span class="dim">{" &middot; ".join(meta)}</span></li>')
+        bh = _last_touch(bt, g.get("scorer") or "", g["t"], 3.0)
+        if not bh:
+            continue
+        marks.append({"sx": bh["sx"], "sy": bh["sy"], "n": gi + 1, "team": g.get("team"),
+                      "ex": g["isx"] if g.get("impact_ok") else None,
+                      "ey": g["isy"] if g.get("impact_ok") else None,
+                      "tip": f'Goal {gi + 1}: {g.get("scorer") or "?"}'})
+    meta = playback.get("meta") or {}
+    inner = fm.goals_svg(marks, numbered=True)
     return f"""
       <section id="goalmap" class="card">
-        <div class="section-title">
-          <span>Goal map</span>
-          <span class="dim" style="text-transform:none;letter-spacing:0">
-            Where each goal was struck from, traced back through the build-up.
-          </span>
-        </div>
-        <div style="max-width:560px;margin:8px auto 0">{pitch}</div>
+        <div class="section-title"><span>Goal map</span></div>
+        <div class="fm-map">{fm.head_html(False, meta.get("t0_name") or "Blue", meta.get("t1_name") or "Orange")}
+        {fm.svg(inner, oriented=False)}
+        <div class="fm-foot"><span class="fm-count tnum">{len(goals)} goal{"s" if len(goals) != 1 else ""}</span>
+        {fm.legend_html(fm.LEGENDS["goals"])}</div></div>
+        <ol class="gm-list">{"".join(items)}</ol>
+      </section>
+    """
+
+
+def _shot_map_html(playback: dict) -> str:
+    """Match shots map on the shared field component, as played: each shot on
+    goal at the shooter's last touch, team-coloured."""
+    from . import fieldmap as fm
+    shots = playback.get("shots") or []
+    if not shots:
+        return ""
+    pts = [{**sh, "tip": sh.get("player") or ""} for sh in shots]
+    b = sum(1 for sh in shots if sh.get("team") == 0)
+    o = sum(1 for sh in shots if sh.get("team") == 1)
+    meta = playback.get("meta") or {}
+    return f"""
+      <section id="shotmap" class="card">
+        <div class="section-title"><span>Shots</span></div>
+        <div class="fm-map">{fm.head_html(False, meta.get("t0_name") or "Blue", meta.get("t1_name") or "Orange")}
+        {fm.svg(fm.dots_svg(pts, team_colours=True), oriented=False)}
+        <div class="fm-foot"><span class="fm-count tnum">{b} Blue &middot; {o} Orange</span>
+        {fm.legend_html(fm.LEGENDS["shots"])}</div></div>
       </section>
     """
 
@@ -4377,96 +4955,106 @@ def _touch_spots_svg(playback: dict, player_filter: str | None = None,
              if bh.get("team") == 1 else bh)
             for bh in ball
         ]
-    r = 3.2 if compact else 4.5
-    dots = "".join(
-        f'<circle class="tspot" cx="{bh["sx"]:.1f}" cy="{bh["sy"]:.1f}" r="{r}"/>'
-        for bh in ball
-    )
-    pitch_cls = "hm-pitch hm-pitch-compact" if compact else "hm-pitch"
-    return (
-        f'<svg viewBox="0 0 {vb_w} {vb_h}" class="{pitch_cls}" '
-        f'xmlns="http://www.w3.org/2000/svg">'
-        f'<rect class="pb-field" x="{pad_x:.1f}" y="{pad_y:.1f}" '
-        f'width="{pitch_w}" height="{pitch_h}" />'
-        f'<line class="pb-midline" x1="{vb_w/2:.1f}" y1="{pad_y:.1f}" '
-        f'x2="{vb_w/2:.1f}" y2="{pad_y + pitch_h:.1f}" />'
-        f'<circle class="pb-midcircle" cx="{vb_w/2:.1f}" cy="{vb_h/2:.1f}" r="48" fill="none" />'
-        f'<rect class="pb-net pb-net-blue" x="{pad_x - 10:.1f}" '
-        f'y="{pad_y + pitch_h/2 - 60:.1f}" width="10" height="120" />'
-        f'<rect class="pb-net pb-net-orng" x="{pad_x + pitch_w:.1f}" '
-        f'y="{pad_y + pitch_h/2 - 60:.1f}" width="10" height="120" />'
-        f'<g class="tspots">{dots}</g>'
-        f'</svg>'
-    )
+    from . import fieldmap as fm
+    pts = [{"sx": bh["sx"], "sy": bh["sy"], "team": bh.get("team")} for bh in ball]
+    return fm.svg(fm.dots_svg(pts, team_colours=True), oriented=orient, compact=compact)
+
+
+_HEAT_RAMPS = {
+    # (R, G, B, A) tables sampled at 8 evenly spaced density levels, sparse->dense.
+    0: ("0.05 0.06 0.10 0.18 0.34 0.58 0.82 1", "0.10 0.28 0.46 0.62 0.76 0.88 0.95 1",
+        "0.30 0.55 0.78 0.92 0.99 1 1 1"),
+    1: ("0.25 0.50 0.74 0.92 1 1 1 1", "0.08 0.20 0.36 0.52 0.68 0.82 0.92 1",
+        "0.05 0.06 0.09 0.16 0.28 0.48 0.74 1"),
+    # Light theme field maps: pale blue -> accent -> deep navy.
+    "light": ("0.62 0.45 0.30 0.18 0.10 0.07 0.05 0.04", "0.80 0.68 0.56 0.47 0.40 0.30 0.20 0.13",
+              "0.95 0.90 0.84 0.78 0.69 0.56 0.43 0.30"),
+    None: ("0.13 0.10 0.12 0.34 0.74 0.97 1 1", "0.09 0.36 0.66 0.86 0.89 0.70 0.40 0.18",
+           "0.28 0.69 0.73 0.43 0.17 0.06 0.05 0.12"),
+}
+_HEAT_ALPHA = "0 0.55 0.72 0.84 0.90 0.95 0.98 1"
+
+
+def _heat_png_data_uri(ball: list, svg: dict, team, compact: bool,
+                       alpha: str | None = None) -> str:
+    """Density image for a heatmap, computed server-side.
+
+    Touches are binned onto a grid over the pitch, smoothed with a Gaussian and
+    normalised to the busiest cell, so the hottest spot always reaches the top
+    of the colour ramp whatever the touch count. (The old in-browser SVG filter
+    used a fixed opacity per touch: with a few dozen touches nothing got past
+    the faint end of the ramp, and the filter region clipped the blobs.)
+    Returned as a small PNG data URI that the browser scales up smoothly."""
+    import base64, math, struct, zlib
+    nx, ny = 100, 40
+    pad_x, pad_y = svg["pad_x"], svg["pad_y"]
+    pw, ph = svg["pitch_w"], svg["pitch_h"]
+    grid = [[0.0] * nx for _ in range(ny)]
+    for bh in ball:
+        gx = int((bh["sx"] - pad_x) / pw * nx)
+        gy = int((bh["sy"] - pad_y) / ph * ny)
+        grid[min(max(gy, 0), ny - 1)][min(max(gx, 0), nx - 1)] += 1.0
+    n = len(ball)
+    # Smoothing by sample size: a few hundred touches on a 100 x 40 grid at
+    # sigma 1.4 read as speckle (11/23, Compare's last-20 maps), so the blur
+    # stays wide until there are thousands of touches.
+    sigma = (2.2 if compact else 2.6) if n < 80 else (2.6 if n < 1500 else (2.0 if n < 5000 else 1.7))
+    rad = int(math.ceil(sigma * 3))
+    ker = [math.exp(-(k * k) / (2 * sigma * sigma)) for k in range(-rad, rad + 1)]
+    tmp = [[sum(row[x + k - rad] * ker[k] for k in range(len(ker)) if 0 <= x + k - rad < nx)
+            for x in range(nx)] for row in grid]
+    dens = [[sum(tmp[y + k - rad][x] * ker[k] for k in range(len(ker)) if 0 <= y + k - rad < ny)
+             for x in range(nx)] for y in range(ny)]
+    peak = max(max(r) for r in dens) or 1.0
+    rr, gg, bb = (list(map(float, t.split())) for t in _HEAT_RAMPS.get(team, _HEAT_RAMPS[None]))
+    aa = list(map(float, (alpha or _HEAT_ALPHA).split()))
+
+    def lut(tab, v):
+        f = v * (len(tab) - 1)
+        i = min(int(f), len(tab) - 2)
+        return tab[i] + (tab[i + 1] - tab[i]) * (f - i)
+
+    raw = bytearray()
+    for y in range(ny):
+        raw.append(0)
+        for x in range(nx):
+            v = (dens[y][x] / peak) ** 0.75  # lift mid densities a little
+            if v < 0.03:
+                raw += b"\x00\x00\x00\x00"
+                continue
+            raw += bytes((int(lut(rr, v) * 255), int(lut(gg, v) * 255),
+                          int(lut(bb, v) * 255), int(lut(aa, v) * 255)))
+
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", nx, ny, 8, 6, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+           + chunk(b"IEND", b""))
+    return "data:image/png;base64," + base64.b64encode(png).decode()
 
 
 def _heat_pitch_svg(ball: list, svg: dict, compact: bool, key: str,
                     team: int | None = None, legend_label: str = "touches") -> str:
-    """Render ONE density pitch for a list of touches (one team's, or all of
-    them when only one team is present). `team` picks the colour ramp: 0=blue,
-    1=orange, None=legacy thermal (ball-only maps)."""
+    """Render ONE density pitch for a list of touches. `team` picks the colour
+    ramp: 0=blue, 1=orange, None=thermal."""
     if not ball:
         return ""
     vb_w, vb_h = svg["vb_w"], svg["vb_h"]
     pad_x, pad_y = svg["pad_x"], svg["pad_y"]
     pitch_w, pitch_h = svg["pitch_w"], svg["pitch_h"]
-    # Per-point opacity adapts to touch count so a ~40-touch mini and a dense
-    # lifetime map both land in a readable density band. Sparse data can't be
-    # both smooth AND warm, so minis stay tight (warm marks) while dense maps use
-    # a wider blur + lower opacity (hot zones emerge instead of saturating).
-    n = len(ball)
-    pt_opacity = max(0.06, min(0.60, 2.4 / (n ** 0.5)))
-    pt_r  = 5 if compact else 6
-    blur  = 4 if compact else 13
     sfx = f"-{key}" if key else ""
-    heat_id = f"heat{sfx}"
-    pts = "".join(
-        f'<circle cx="{bh["sx"]:.1f}" cy="{bh["sy"]:.1f}" r="{pt_r}" '
-        f'fill="#000" fill-opacity="{pt_opacity:.3f}"/>'
-        for bh in ball
-    )
-    # Blur the splats into a density field, copy density into every channel, then
-    # recolour sparse->dense through a SINGLE-HUE ramp keyed to the team, so a
-    # "Blue" pitch reads blue and an "Orange" pitch reads orange (peaks go
-    # white-hot for legibility). team=None keeps the legacy thermal rainbow.
-    alpha = "0 0.42 0.66 0.82 0.90 0.95 0.98 1"
-    if team == 0:        # blue: deep blue -> cyan -> white-hot
-        fr = "0.05 0.06 0.10 0.18 0.34 0.58 0.82 1"
-        fg = "0.10 0.28 0.46 0.62 0.76 0.88 0.95 1"
-        fb = "0.30 0.55 0.78 0.92 0.99 1 1 1"
-    elif team == 1:      # orange: deep orange -> amber -> white-hot
-        fr = "0.25 0.50 0.74 0.92 1 1 1 1"
-        fg = "0.08 0.20 0.36 0.52 0.68 0.82 0.92 1"
-        fb = "0.05 0.06 0.09 0.16 0.28 0.48 0.74 1"
-    else:                # legacy thermal: indigo -> blue -> teal -> green -> yellow -> red
-        fr = "0.13 0.10 0.12 0.34 0.74 0.97 1 1"
-        fg = "0.09 0.36 0.66 0.86 0.89 0.70 0.40 0.18"
-        fb = "0.28 0.69 0.73 0.43 0.17 0.06 0.05 0.12"
-    defs = (
-        f'<defs>'
-        f'<filter id="{heat_id}" x="-15%" y="-15%" width="130%" height="130%" '
-        f'color-interpolation-filters="sRGB">'
-        f'<feGaussianBlur in="SourceGraphic" stdDeviation="{blur}" result="b"/>'
-        f'<feColorMatrix in="b" type="matrix" '
-        f'values="0 0 0 2.6 0  0 0 0 2.6 0  0 0 0 2.6 0  0 0 0 2.6 0" result="d"/>'
-        f'<feComponentTransfer in="d">'
-        f'<feFuncR type="table" tableValues="{fr}"/>'
-        f'<feFuncG type="table" tableValues="{fg}"/>'
-        f'<feFuncB type="table" tableValues="{fb}"/>'
-        f'<feFuncA type="table" tableValues="{alpha}"/>'
-        f'</feComponentTransfer>'
-        f'</filter>'
-        f'</defs>'
-    )
+    img = _heat_png_data_uri(ball, svg, team, compact)
     legend = "" if compact else _heat_legend_svg(vb_w, vb_h, sfx, team, label=legend_label)
     pitch_cls = "hm-pitch hm-pitch-compact" if compact else "hm-pitch"
     return (
         f'<svg viewBox="0 0 {vb_w} {vb_h}" class="{pitch_cls}" '
         f'xmlns="http://www.w3.org/2000/svg">'
-        f'{defs}'
         f'<rect class="pb-field" x="{pad_x:.1f}" y="{pad_y:.1f}" '
         f'width="{pitch_w}" height="{pitch_h}" />'
-        f'<g filter="url(#{heat_id})">{pts}</g>'
+        f'<image href="{img}" x="{pad_x:.1f}" y="{pad_y:.1f}" width="{pitch_w}" '
+        f'height="{pitch_h}" preserveAspectRatio="none" style="image-rendering:auto" />'
         f'<line class="pb-midline" x1="{vb_w/2:.1f}" y1="{pad_y:.1f}" '
         f'x2="{vb_w/2:.1f}" y2="{pad_y + pitch_h:.1f}" />'
         f'<circle class="pb-midcircle" cx="{vb_w/2:.1f}" cy="{vb_h/2:.1f}" r="48" fill="none" />'
@@ -4572,25 +5160,15 @@ def _kickoff_card_html(playback: dict, players, viewer_pid: str | None,
 
 
 def _match_insights_html(playback: dict, t0_name: str, t1_name: str) -> str:
-    """Insights card: ball touch heatmap + possession + ball-half pressure.
-
-    All three are derived from BallHit positions. Possession and pressure are
-    estimates rather than ground-truth (RL doesn't expose continuous ball
-    state) but the inter-hit intervals give a reasonable proxy."""
+    """Field-tilt card: share of ball contacts made in the opponent's half,
+    from BallHit positions."""
     ball = playback.get("ball_track") or []
     if not ball:
         return ""
 
-    # ---- Touch share (possession proxy) ------------------------------------
-    # Per-touch timing isn't reliable: uploaded matches arrive batched with a
-    # single received_at, so inter-touch intervals collapse to zero (this was
-    # the "possession 0% / pressure 50-50" bug). Use touch COUNTS instead — a
-    # robust proxy that works for every match. Each team's share of contacts.
-    b_touch = sum(1 for bh in ball if bh.get("team") == 0)
-    o_touch = sum(1 for bh in ball if bh.get("team") == 1)
-    total_touch = b_touch + o_touch or 1
-    b_pct = b_touch / total_touch * 100
-    o_pct = o_touch / total_touch * 100
+    # Touch share and per-player touches live in the Team comparison card
+    # (from the game's touch counter); this card keeps only field tilt, which
+    # needs the BallHit positions.
 
     # ---- Field tilt (pressure proxy) ---------------------------------------
     # Team 0 (Blue) defends -Y and attacks +Y (Orange's half); Orange attacks
@@ -4599,92 +5177,27 @@ def _match_insights_html(playback: dict, t0_name: str, t1_name: str) -> str:
     # (count, not time, so it survives the batched-timestamp upload).
     b_attack = sum(1 for bh in ball if (bh.get("y") or 0) > 300)
     o_attack = sum(1 for bh in ball if (bh.get("y") or 0) < -300)
-    pres_total = b_attack + o_attack or 1
+    if not (b_attack or o_attack):
+        return ""
+    pres_total = b_attack + o_attack
     b_pres = b_attack / pres_total * 100
     o_pres = o_attack / pres_total * 100
 
-    # ---- Touches per player ------------------------------------------------
-    by_player: dict[str, dict] = {}
-    for bh in ball:
-        name = bh["player"]
-        if not name:
-            continue
-        team = bh["team"]
-        d = by_player.setdefault(name, {"team": team, "n": 0})
-        d["n"] += 1
-
-    # Sort: Blue first (by descending touches), then Orange.
-    blue_touch = sorted(((n, v) for n, v in by_player.items() if v["team"] == 0),
-                        key=lambda kv: -kv[1]["n"])
-    orng_touch = sorted(((n, v) for n, v in by_player.items() if v["team"] == 1),
-                        key=lambda kv: -kv[1]["n"])
-    total_blue_touch = sum(v["n"] for _, v in blue_touch) or 1
-    total_orng_touch = sum(v["n"] for _, v in orng_touch) or 1
-
-    def touch_rows(team_list, total, tcls):
-        out = []
-        for name, v in team_list:
-            pct = v["n"] / total * 100
-            out.append(
-                f'<li class="touch-row {tcls}">'
-                f'<span class="touch-name">{html.escape(name)}</span>'
-                f'<span class="touch-bar"><span class="touch-bar-fill" '
-                f'style="width:{pct:.1f}%"></span></span>'
-                f'<span class="touch-num tnum">{v["n"]} <span class="dim">({pct:.0f}%)</span></span>'
-                f'</li>'
-            )
-        return "".join(out)
-
     return f"""
       <div class="card insights-card">
-        <div class="section-title">
-          <span>Match insights</span>
-          <span class="dim" style="text-transform:none;letter-spacing:0">
-            Derived from {len(ball)} ball contacts. Touch share and field tilt
-            are from contact counts and positions.
-          </span>
+        <div class="section-title"><span>Field tilt</span></div>
+        <div class="insights-subtitle">Ball contacts in the opponent's half</div>
+        <div class="dual-bar">
+          <div class="dual-bar-blue" style="width:{b_pres:.1f}%">
+            <span class="dual-bar-label">{b_pres:.0f}%</span>
+          </div>
+          <div class="dual-bar-orng" style="width:{o_pres:.1f}%">
+            <span class="dual-bar-label">{o_pres:.0f}%</span>
+          </div>
         </div>
-
-        <div class="insights-row">
-          <div class="insights-bars">
-            <div class="insights-subtitle">Touch share (share of ball contacts)</div>
-            <div class="dual-bar">
-              <div class="dual-bar-blue" style="width:{b_pct:.1f}%">
-                <span class="dual-bar-label">{b_pct:.0f}%</span>
-              </div>
-              <div class="dual-bar-orng" style="width:{o_pct:.1f}%">
-                <span class="dual-bar-label">{o_pct:.0f}%</span>
-              </div>
-            </div>
-            <div class="dual-bar-foot">
-              <span class="team-blue team-name-truncate" title="{html.escape(t0_name)}">{html.escape(t0_name)}</span>
-              <span class="team-orng team-name-truncate" title="{html.escape(t1_name)}">{html.escape(t1_name)}</span>
-            </div>
-
-            <div class="insights-subtitle" style="margin-top:14px">
-              Field tilt (contacts in opponent's half)
-            </div>
-            <div class="dual-bar">
-              <div class="dual-bar-blue" style="width:{b_pres:.1f}%">
-                <span class="dual-bar-label">{b_pres:.0f}%</span>
-              </div>
-              <div class="dual-bar-orng" style="width:{o_pres:.1f}%">
-                <span class="dual-bar-label">{o_pres:.0f}%</span>
-              </div>
-            </div>
-            <div class="dual-bar-foot">
-              <span class="team-blue team-name-truncate" title="{html.escape(t0_name)}">{html.escape(t0_name)} attacking</span>
-              <span class="team-orng team-name-truncate" title="{html.escape(t1_name)}">{html.escape(t1_name)} attacking</span>
-            </div>
-          </div>
-
-          <div class="insights-touches">
-            <div class="insights-subtitle">Touches by player</div>
-            <ul class="touch-list">
-              {touch_rows(blue_touch, total_blue_touch, "team-blue")}
-              {touch_rows(orng_touch, total_orng_touch, "team-orng")}
-            </ul>
-          </div>
+        <div class="dual-bar-foot">
+          <span class="team-blue">{html.escape(t0_name)}</span>
+          <span class="team-orng">{html.escape(t1_name)}</span>
         </div>
       </div>
     """
@@ -4824,15 +5337,6 @@ PortNumber=49123</pre>
       </section>
 
       <section>
-        <h2>Pro-tier benchmarks</h2>
-        <p>The Compare page now shows a <em>Pro tier</em> reference column. Those
-          numbers are rough averages from Champion-through-Grand-Champion-tier
-          competitive play; treat them as orientation, not targets. A 30% shooting
-          percentage looks pedestrian until you realize that's the GC range and you
-          rarely see better even in RLCS broadcasts.</p>
-      </section>
-
-      <section>
         <h2>Icons + attribution</h2>
         <p>The point icons (Goal, Aerial Goal, Epic Save, Hat Trick, MVP, etc.) are
           from the
@@ -4877,9 +5381,11 @@ def _player_breakdown_html(store, primary_id: str | None, name: str | None,
     def sd(a, b):
         return (a or 0) / b if b else 0.0
 
+    tracked = _movement_tracked(r)
+
     def tickpct(n):
-        """Tick-share % — needs ~1000 ticks of coverage to be representative."""
-        return (n or 0) / ticks * 100 if ticks >= 1000 else None
+        """Tick-share %, or not tracked (opponents' car state never arrives)."""
+        return (n or 0) / ticks * 100 if tracked else NT_MOVEMENT
 
     def third(key):
         thirds = td.get("thirds") if td else None
@@ -4889,17 +5395,19 @@ def _player_breakdown_html(store, primary_id: str | None, name: str | None,
         return thirds.get(key, 0) / t * 100 if t else None
 
     def num(v, fmt):
-        return fmt.format(v) if isinstance(v, (int, float)) else "n/a"
+        if isinstance(v, _NotTracked):
+            return _nt_html(v)
+        return fmt.format(v) if isinstance(v, (int, float)) else "\u2014"
 
     gp = (d.get("goal_participation_num", 0) / d["goal_participation_den"] * 100) \
         if d.get("goal_participation_den") else None
     ags = (d.get("goal_speed_sum", 0) / d["goal_count"]) if d.get("goal_count") else None
-    bpm = ((r.get("boost_used") or 0) / (ticks / 30 / 60)) if ticks >= 1000 else None
-    avg_speed = sd(r.get("speed_sum"), ticks) if ticks >= 1000 else None
-    boost_tot = r.get("boost_used") if ticks >= 1000 else None
-    boost_avg = sd(r.get("boost_used"), m) if ticks >= 1000 else None
-    dg, dr = d.get("demos_given", 0), d.get("demos_received", 0)
-    kd = "∞" if (dr == 0 and dg > 0) else (f"{dg / dr:.2f}" if dr else "n/a")
+    bpm = ((r.get("boost_used") or 0) / (ticks / 30 / 60)) if tracked else NT_MOVEMENT
+    avg_speed = sd(r.get("speed_sum"), ticks) if tracked else NT_MOVEMENT
+    boost_tot = r.get("boost_used") if tracked else NT_MOVEMENT
+    boost_avg = sd(r.get("boost_used"), r.get("tracked_matches")) if tracked else NT_MOVEMENT
+    dg, dr = (r.get("demos") or 0), d.get("demos_received", 0)
+    kd = "∞" if (dr == 0 and dg > 0) else (f"{dg / dr:.2f}" if dr else "\u2014")
 
     sections = [
         ("Volume", "single", [
@@ -4913,11 +5421,11 @@ def _player_breakdown_html(store, primary_id: str | None, name: str | None,
             ("Score / touch", num(sd(r.get('score'), r.get('touches')), "{:.2f}")),
             ("Goal participation", num(gp, "{:.1f}%")),
             ("Avg goal speed (kph)", num(ags, "{:.0f}")),
+            ("Fastest goal (kph)", num(d.get("goal_speed_max") or None, "{:.0f}")),
+            ("Hardest hit (kph)", num(d.get("hit_speed_max") or None, "{:.0f}")),
         ]),
         ("Combat", "single", [
-            ("Demos delivered (total)", f"{dg:.0f}"),
             ("Demos received (total)", f"{dr:.0f}"),
-            ("Demos delivered / match", num(sd(dg, m), "{:.2f}")),
             ("Demos received / match", num(sd(dr, m), "{:.2f}")),
             ("Demo K/D", kd),
             ("Crossbar hits", f"{d.get('crossbar_hits', 0):.0f}"),
@@ -4950,7 +5458,7 @@ def _player_breakdown_html(store, primary_id: str | None, name: str | None,
             ("Time in air %", num(tickpct(r.get('ticks_air')), "{:.1f}%")),
             ("Time on wall %", num(tickpct(r.get('ticks_wall')), "{:.1f}%")),
             ("Time on ground %", num(tickpct(r.get('ticks_ground')), "{:.1f}%")),
-            ("Avg speed", num(avg_speed, "{:.1f}")),
+            ("Avg speed (km/h)", num(avg_speed, "{:.1f}")),
         ]),
         ("Boost (total · per match)", "totavg", [
             ("Boost used", num(boost_tot, "{:,.0f}"), num(boost_avg, "{:,.0f}")),
@@ -4961,7 +5469,6 @@ def _player_breakdown_html(store, primary_id: str | None, name: str | None,
             ("Time at 100 boost %", num(tickpct(r.get('ticks_full')), "{:.1f}%")),
         ]),
         ("Ball positioning (across matches)", "single", [
-            ("Ball touches", num(td.get('touches') if td else None, "{:,.0f}")),
             ("Defensive third %", num(third('def'), "{:.1f}%")),
             ("Neutral third %", num(third('neu'), "{:.1f}%")),
             ("Offensive third %", num(third('off'), "{:.1f}%")),
@@ -4982,7 +5489,7 @@ def _player_breakdown_html(store, primary_id: str | None, name: str | None,
             else:
                 label, tot, avg = mrow
                 avg_html = (f'<div class="compare-avg">{avg} / match</div>'
-                            if avg != "n/a" else "")
+                            if avg != "\u2014" and 'class="nt"' not in avg else "")
                 out.append(
                     f'<tr><td class="compare-metric">{_stat_icon_html(label)}{label}</td>'
                     f'<td class="compare-val compare-totavg">'
@@ -5043,19 +5550,12 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
         _lifetime_touch_data(store, slot_name, scopes[i]) if slot_name else None
         for i, slot_name in enumerate(slots)
     ]
-    # Shot maps (where each player's goals were struck from) — selectable
-    # alongside touch maps via the heatmap-type dropdown. Scoped to the same
-    # last-N sample window as the rest of the page so the "Sample" filter
-    # actually moves the maps.
-    shot_data = [
-        _lifetime_shot_data(store, slot_name, scopes[i]) if slot_name else None
+    # Field maps (touches, goals, shots, passes, assists, saves), scoped to the
+    # same last-N window as the table.
+    map_data = [
+        _lifetime_maps(store, slot_name, scopes[i]) if slot_name else None
         for i, slot_name in enumerate(slots)
     ]
-    # Heatmaps share the sampled `touch_data` (already scoped to scopes[i]) so the
-    # touch map, the shot map, and the positioning rows in the table all reflect
-    # the same window the user picked. With no sample (last falsy) every scope is
-    # None → full history, matching the "(lifetime)" heading.
-    touch_data_hm = touch_data
 
     def option_list(selected: str) -> str:
         opts = ['<option value="">(select a player)</option>']
@@ -5085,18 +5585,21 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
         return (a or 0) / b if b else 0.0
 
     def pct_if(ticks, num):
-        """Only return % when we have enough ticks for the value to be
-        representative. Below 1000 ticks (~33s of play), opponents' goal-cam
-        tail data leads to misleading splits."""
+        """Tick share, or NotTracked when the feed never tracked this player's
+        car for a whole match (opponents)."""
         if not ticks or ticks < 1000:
-            return None
+            return NT_MOVEMENT
         return (num or 0) / ticks
 
     # Pre-compute per-match averages for derived stats too.
     def avg_per_match(field):
         return [safe_div(d.get(field, 0), r.get("matches")) for d, r in zip(derived_rows, rows)]
 
-    demos_given_avg = avg_per_match("demos_given")
+    # Demos delivered = the scoreboard's own count (shown under Per-stat
+    # output); the stat feed's Demolish events can miss a few, so they only
+    # supply demos received.
+    for d, r in zip(derived_rows, rows):
+        d["demos_given"] = r.get("demos") or 0
     demos_received_avg = avg_per_match("demos_received")
     # K/D ratio with sensible behaviour when denominator is 0:
     def kd_pair(d):
@@ -5121,8 +5624,8 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
     # have enough ticks; falls back to None otherwise).
     def bpm_of(row):
         ticks = row.get("ticks") or 0
-        if ticks < 1000:
-            return None
+        if not _movement_tracked(row):
+            return NT_MOVEMENT
         minutes = ticks / 30 / 60
         return (row.get("boost_used") or 0) / minutes if minutes else None
     bpm_vals = [bpm_of(r) for r in rows]
@@ -5164,14 +5667,14 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
              goal_part, True),
             ("Avg goal speed (kph)", lambda v: f"{v:.0f}",
              avg_goal_speed, True),
+            ("Fastest goal (kph)", lambda v: f"{v:.0f}",
+             [d.get("goal_speed_max") or None for d in derived_rows], True),
+            ("Hardest hit (kph)", lambda v: f"{v:.0f}",
+             [d.get("hit_speed_max") or None for d in derived_rows], True),
         ]),
         ("Combat", "single", [
-            ("Demos delivered (total)", lambda v: f"{v:.0f}",
-             [d.get("demos_given", 0)   for d in derived_rows], True),
             ("Demos received (total)",  lambda v: f"{v:.0f}",
              [d.get("demos_received", 0) for d in derived_rows], False),
-            ("Demos delivered / match",  lambda v: f"{v:.2f}",
-             demos_given_avg, True),
             ("Demos received / match",   lambda v: f"{v:.2f}",
              demos_received_avg, False),
             ("Demo K/D",                lambda v: ("∞" if v == float('inf') else f"{v:.2f}"),
@@ -5220,18 +5723,18 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
             ("Supersonic %",     lambda v: f"{v*100:.1f}%",
              [pct_if(r.get("ticks"), r.get("ticks_super"))  for r in rows], True),
             ("Time in air %",    lambda v: f"{v*100:.1f}%",
-             [pct_if(r.get("ticks"), r.get("ticks_air"))    for r in rows], True),
+             [pct_if(r.get("ticks"), r.get("ticks_air")) for r in rows], True),
             ("Time on wall %",   lambda v: f"{v*100:.1f}%",
              [pct_if(r.get("ticks"), r.get("ticks_wall"))   for r in rows], True),
             ("Time on ground %", lambda v: f"{v*100:.1f}%",
              [pct_if(r.get("ticks"), r.get("ticks_ground")) for r in rows], False),
-            ("Avg speed",        lambda v: f"{v:.1f}",
-             [safe_div(r.get("speed_sum"), r.get("ticks")) if (r.get("ticks") or 0) >= 1000 else None for r in rows], True),
+            ("Avg speed (km/h)", lambda v: f"{v:.1f}",
+             [safe_div(r.get("speed_sum"), r.get("ticks")) if _movement_tracked(r) else NT_MOVEMENT for r in rows], True),
         ]),
         ("Boost (total · per match)", "totavg", [
             ("Boost used", lambda v: f"{v:,.0f}", lambda v: f"{v:,.0f}",
-             [r.get("boost_used") if (r.get("ticks") or 0) >= 1000 else None for r in rows],
-             [safe_div(r.get("boost_used"), r.get("matches")) if (r.get("ticks") or 0) >= 1000 else None for r in rows], True),
+             [r.get("boost_used") if _movement_tracked(r) else NT_MOVEMENT for r in rows],
+             [safe_div(r.get("boost_used"), r.get("tracked_matches")) if _movement_tracked(r) else NT_MOVEMENT for r in rows], True),
         ]),
         ("Boost timing", "single", [
             ("BPM (boost used per minute)", lambda v: f"{v:.0f}",
@@ -5244,87 +5747,114 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
              [pct_if(r.get("ticks"), r.get("ticks_full")) for r in rows], True),
         ]),
         ("Ball positioning (across matches)", "single", [
-            ("Ball touches",      lambda v: f"{v:,.0f}",
-             [td.get("touches") if td else None for td in touch_data], True),
             ("Defensive third %", lambda v: f"{v:.1f}%", def_pct_vals, False),
             ("Neutral third %",   lambda v: f"{v:.1f}%", neu_pct_vals, True),
             ("Offensive third %", lambda v: f"{v:.1f}%", off_pct_vals, True),
         ]),
     ]
 
-    # Equal-width slot columns + a "Pro tier" benchmark column at the end.
+    # Two layouts of the same numbers: side by side (players as columns) and
+    # stacked (one table per section, players as rows). The choice is kept in
+    # localStorage ("chumstats-cmp-layout").
     n_slots = len(slots)
-    n_cols = 1 + n_slots + 1  # metric + slots + benchmark
+    n_cols = 1 + n_slots
     colgroup = ('<colgroup><col class="compare-col-metric"/>'
                 + ''.join('<col class="compare-col-slot"/>' for _ in slots)
-                + '<col class="compare-col-pro"/>'
                 + '</colgroup>')
     header_cells = ['<th class="compare-metric-col">Metric</th>']
     for i, slot in enumerate(slots):
         # slot is a raw, user-controlled player name (from ?names= or defaults).
         display_name = html.escape(slot or f"(empty slot {i+1})")
         header_cells.append(f'<th class="compare-col">{display_name}</th>')
-    header_cells.append(
-        '<th class="compare-pro-col" '
-        'title="Soft benchmarks from competitive RL play (Champion/GC tier). '
-        'Treat as references, not hard targets.">Pro tier</th>'
-    )
 
     def winner_classes(values, higher_better):
-        clean = [v for v in values if isinstance(v, (int, float))]
+        clean = [v for v in values
+                 if isinstance(v, (int, float)) and not isinstance(v, bool)]
         if len(clean) >= 2 and len(set(clean)) > 1:
             target = max(clean) if higher_better else min(clean)
             return ["best" if v == target else "" for v in values]
         return ["" for _ in values]
 
-    def pro_cell(label: str) -> str:
-        v = _PRO_BENCHMARKS.get(label)
-        if not v:
-            return '<td class="compare-pro-val dim">--</td>'
-        return f'<td class="compare-pro-val tnum">{v}</td>'
+    def fmt_cell(v, formatter):
+        if isinstance(v, _NotTracked):
+            return _nt_html(v)
+        if isinstance(v, (int, float)):
+            return formatter(v)
+        return "\u2014"
 
-    rows_html: list[str] = []
-    for section_entry in sections:
-        section_name, kind, section_metrics = section_entry
-        rows_html.append(
-            f'<tr class="compare-section-row"><td colspan="{n_cols}">{section_name}</td></tr>'
-        )
+    # Normalise each metric to (label, [(main_html, sub_html)], classes).
+    norm_sections: list = []
+    for section_name, kind, section_metrics in sections:
+        metrics = []
         if kind == "single":
             for label, formatter, values, higher_better in section_metrics:
-                formatted = [(formatter(v) if isinstance(v, (int, float)) else "n/a") for v in values]
-                classes = winner_classes(values, higher_better)
-                cells = [f'<td class="compare-metric">{_stat_icon_html(label)}{label}</td>']
-                for v, c in zip(formatted, classes):
-                    cls = ("compare-val " + c).strip()
-                    cells.append(f'<td class="{cls}">{v}</td>')
-                cells.append(pro_cell(label))
-                rows_html.append(f'<tr>{"".join(cells)}</tr>')
-        else:  # totavg
+                cells = [(fmt_cell(v, formatter), "") for v in values]
+                metrics.append((label, cells, winner_classes(values, higher_better)))
+        else:  # totavg: highlight on the per-match average so match counts don't decide
             for label, f_tot, f_avg, totals_vals, avg_vals, higher_better in section_metrics:
-                # Highlight on per-match average so players with different match
-                # counts compare fairly (raw totals would just reward whoever has
-                # played more games).
-                classes = winner_classes(avg_vals, higher_better)
-                cells = [f'<td class="compare-metric">{_stat_icon_html(label)}{label}</td>']
-                for tot, avg, c in zip(totals_vals, avg_vals, classes):
-                    tot_s = f_tot(tot) if isinstance(tot, (int, float)) else "n/a"
-                    avg_s = (f_avg(avg) + " / match") if isinstance(avg, (int, float)) else ""
-                    cls = ("compare-val compare-totavg " + c).strip()
-                    cells.append(
-                        f'<td class="{cls}">'
-                        f'<div class="compare-tot">{tot_s}</div>'
-                        f'<div class="compare-avg">{avg_s}</div>'
-                        f'</td>'
-                    )
-                cells.append(pro_cell(label))
-                rows_html.append(f'<tr>{"".join(cells)}</tr>')
+                cells = []
+                for tot, avg in zip(totals_vals, avg_vals):
+                    sub = (f_avg(avg) + " / match") if (
+                        isinstance(avg, (int, float)) and not isinstance(avg, _NotTracked)) else ""
+                    cells.append((fmt_cell(tot, f_tot), sub))
+                metrics.append((label, cells, winner_classes(avg_vals, higher_better)))
+        norm_sections.append((section_name, kind, metrics))
+
+    rows_html: list[str] = []
+    for section_name, kind, metrics in norm_sections:
+        rows_html.append(
+            f'<tr class="compare-section-row"><td colspan="{n_cols}">{section_name}</td></tr>')
+        for label, cells, classes in metrics:
+            tds = [f'<td class="compare-metric">{_stat_icon_html(label)}{label}</td>']
+            for (main, sub), c in zip(cells, classes):
+                if kind == "single":
+                    tds.append(f'<td class="{("compare-val " + c).strip()}">{main}</td>')
+                else:
+                    tds.append(f'<td class="{("compare-val compare-totavg " + c).strip()}">'
+                               f'<div class="compare-tot">{main}</div>'
+                               f'<div class="compare-avg">{sub}</div></td>')
+            rows_html.append(f'<tr>{"".join(tds)}</tr>')
+
+    stacked_html: list[str] = []
+    for section_name, kind, metrics in norm_sections:
+        head = "".join(f'<th class="num">{_stat_icon_html(lbl)}{lbl}</th>' for lbl, _, _ in metrics)
+        body_rows = []
+        for i, slot in enumerate(slots):
+            nm = html.escape(slot or f"(empty slot {i+1})")
+            tds = [f'<th class="cmp-stack-name" scope="row">{nm}</th>']
+            for _lbl, cells, classes in metrics:
+                main, sub = cells[i]
+                sub_html = f'<div class="compare-avg">{sub}</div>' if sub else ""
+                tds.append(f'<td class="{("compare-val " + classes[i]).strip()}">'
+                           f'<div class="compare-tot">{main}</div>{sub_html}</td>')
+            body_rows.append(f'<tr>{"".join(tds)}</tr>')
+        stacked_html.append(
+            f'<div class="card cmp-stack-sec"><div class="section-title"><span>{section_name}</span></div>'
+            f'<div class="cmp-stack-scroll"><table class="compare-table cmp-stack-table">'
+            f'<thead><tr><th class="cmp-stack-name">Player</th>{head}</tr></thead>'
+            f'<tbody>{"".join(body_rows)}</tbody></table></div></div>')
+
+    layout_seg = (
+        '<div class="seg cmp-layout-seg" role="group" aria-label="Layout">'
+        '<button type="button" class="cmp-layout-btn active" data-layout="side">Side by side</button>'
+        '<button type="button" class="cmp-layout-btn" data-layout="stack">Stacked</button>'
+        '</div>')
+    layout_js = (
+        "<script>(function(){var root=document.getElementById('cmp-root');if(!root)return;"
+        "var btns=root.querySelectorAll('.cmp-layout-btn');"
+        "function set(v){root.setAttribute('data-layout',v);"
+        "btns.forEach(function(b){b.classList.toggle('active',b.dataset.layout===v);});"
+        "try{localStorage.setItem('chumstats-cmp-layout',v);}catch(e){}}"
+        "var saved='side';try{saved=localStorage.getItem('chumstats-cmp-layout')||'side';}catch(e){}"
+        "set(saved==='stack'?'stack':'side');"
+        "btns.forEach(function(b){b.addEventListener('click',function(){set(b.dataset.layout);});});"
+        "})();</script>")
 
     body = f"""
       <div class="page-head">
         <div>
           <h1>Compare players</h1>
-          <div class="sub">Side-by-side lifetime stats. Pick up to 3 players —
-            defaults to the most-played. Best value in each row is highlighted by per-match average.</div>
+          <div class="sub">Pick up to 3 players. Best value in each row is highlighted by per-match average.</div>
         </div>
       </div>
 
@@ -5336,35 +5866,39 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
         <button type="submit" class="copy-btn" style="padding:8px 18px;font-size:12px">Compare</button>
       </form>
 
-      {_compare_heatmap_row(slots, touch_data_hm, shot_data, scope_label=(f"last {last_n}" if last_n else "lifetime"))}
+      <div id="cmp-root" class="cmp-root" data-layout="side">
+        <div class="cmp-layout-bar">{layout_seg}</div>
+        {_maps_block([(slots[i] or f"(empty slot {i+1})", map_data[i]) for i in range(len(slots))], title="Maps", key="cmp-maps", scope_label=(f"last {last_n} matches" if last_n else "lifetime"))}
 
-      <div class="card" style="padding:0;overflow:hidden;margin-top:16px">
-        <table class="compare-table">
-          {colgroup}
-          <thead><tr>{"".join(header_cells)}</tr></thead>
-          <tbody>{"".join(rows_html)}</tbody>
-        </table>
+        <div class="card cmp-side" style="padding:0;overflow:hidden;margin-top:16px">
+          <table class="compare-table">
+            {colgroup}
+            <thead><tr>{"".join(header_cells)}</tr></thead>
+            <tbody>{"".join(rows_html)}</tbody>
+          </table>
+        </div>
+        <div class="cmp-stack">{"".join(stacked_html)}</div>
       </div>
+      {layout_js}
     """
     return _page_wrap("Compare players", body, active="compare")
 
 
 def _compare_heatmap_row(slots: list, touch_data: list, shot_data: list | None = None,
+                         goal_data: list | None = None,
                          scope_label: str = "lifetime") -> str:
-    """Per-slot heatmaps with a TYPE dropdown (touch map / shot map). Both maps
-    render per card; the dropdown toggles which is visible (JS). Skipped entirely
-    if no slot has any touch data. `scope_label` ("lifetime" / "last 20" / …) is
-    shown in the heading so it tracks the active Sample window."""
+    """Per-slot maps with a type toggle: Touch map (density), Goal map (real
+    goals only, where the ball crossed the line) and Shots (each shot on goal
+    at the shooter's last touch). Skipped if no slot has any touch data."""
     if not any(td and td.get("touches") for td in touch_data):
         return ""
     shot_data = shot_data or [None] * len(slots)
-    any_shots = any(sd and sd.get("shots") for sd in shot_data)
+    goal_data = goal_data or [None] * len(slots)
     cards = []
     for i, slot in enumerate(slots):
         td = touch_data[i] if i < len(touch_data) else None
         sd = shot_data[i] if i < len(shot_data) else None
-        # slot is a raw, user-controlled player name — escape once here since
-        # label flows into both element text and a title="" attribute below.
+        gd = goal_data[i] if i < len(goal_data) else None
         label = html.escape(slot or f"(empty slot {i+1})")
         if not td or not td.get("touches"):
             cards.append(
@@ -5374,41 +5908,40 @@ def _compare_heatmap_row(slots: list, touch_data: list, shot_data: list | None =
             continue
         name_slug = "".join(ch if ch.isalnum() else "_" for ch in slot)
         touch_hm = _ball_heatmap_svg(td, compact=True, key=f"cmp-t-{name_slug}")
-        shot_hm = (_ball_heatmap_svg(sd, compact=True, key=f"cmp-s-{name_slug}", exclude_center=False)
-                   if sd and sd.get("shots") else '<div class="compare-hm-empty">No goals yet.</div>')
+        goal_hm = (_spot_map_svg(gd, compact=True) if gd and gd.get("count")
+                   else '<div class="compare-hm-empty">No goals yet.</div>')
+        shot_hm = (_spot_map_svg(sd, compact=True) if sd and sd.get("count")
+                   else '<div class="compare-hm-empty">No shots yet.</div>')
         cards.append(
             f'<div class="compare-hm-card">'
             f'<div class="compare-hm-head" title="{label}">{label}</div>'
             f'<div class="compare-hm-body cmp-hm cmp-hm-touch">{touch_hm}</div>'
+            f'<div class="compare-hm-body cmp-hm cmp-hm-goal" style="display:none">{goal_hm}</div>'
             f'<div class="compare-hm-body cmp-hm cmp-hm-shot" style="display:none">{shot_hm}</div>'
             f'</div>'
         )
-    # Segmented button toggle (matches the site's .seg control) instead of a
-    # native <select>, which didn't match the UI. Touch map is the default view.
     selector = (
-        '<div class="seg cmp-hm-seg" title="Heatmap type">'
-        '<button type="button" class="cmp-hm-btn active" data-hm="touch"'
-        ' title="Where they touch the ball">Touch map</button>'
-        '<button type="button" class="cmp-hm-btn" data-hm="shot"'
-        ' title="Where they score from">Shot map</button>'
-        '</div>') if any_shots else ""
+        '<div class="seg cmp-hm-seg" title="Map type">'
+        '<button type="button" class="cmp-hm-btn active" data-hm="touch">Touches</button>'
+        '<button type="button" class="cmp-hm-btn" data-hm="goal">Goals</button>'
+        '<button type="button" class="cmp-hm-btn" data-hm="shot">Shots</button>'
+        '</div>')
     js = ("<script>(function(){var btns=document.querySelectorAll('.cmp-hm-btn');"
           "if(!btns.length)return;"
           "btns.forEach(function(b){b.addEventListener('click',function(){"
           "var v=b.dataset.hm;"
           "btns.forEach(function(x){x.classList.toggle('active',x===b);});"
-          "document.querySelectorAll('.cmp-hm-touch').forEach(function(e){e.style.display=v==='touch'?'':'none';});"
-          "document.querySelectorAll('.cmp-hm-shot').forEach(function(e){e.style.display=v==='shot'?'':'none';});"
-          "});});})();</script>"
-          ) if any_shots else ""
+          "['touch','goal','shot'].forEach(function(k){"
+          "document.querySelectorAll('.cmp-hm-'+k).forEach(function(e){e.style.display=v===k?'':'none';});});"
+          "});});})();</script>")
     return f"""
       <div class="card" style="margin-top:16px">
         <div class="section-title">
-          <span>Heatmaps ({scope_label})</span>
+          <span>Maps ({scope_label})</span>
           {selector}
         </div>
         <div class="section-sub dim" style="margin:-4px 0 10px;text-transform:none;letter-spacing:0">
-          Rotated so each player attacks &#8594; (right). Brighter = more.
+          Each player attacks right. Goals: where the ball crossed the line. Shots: the shooter's last touch.
         </div>
         <div class="compare-hm-row">{"".join(cards)}</div>
         {js}
@@ -6012,7 +6545,7 @@ def _clan_page_html(store, members: list[str], *, self_name: str | None = None,
     as a 'clan match' when 2+ members are on the same team. Renders combined
     W-L, top contributors, lifetime touch heatmap, and recent clan matches."""
     from urllib.parse import quote
-    from .analytics import _lifetime_row
+    from .analytics import _lifetime_row, valid_match_sql
 
     bot_filter = "" if include_bots else "WHERE COALESCE(max_bot, 0) = 0"
     with store._conn() as con:
@@ -6070,7 +6603,7 @@ def _clan_page_html(store, members: list[str], *, self_name: str | None = None,
             JOIN matches m ON m.id = mps.match_id
             WHERE mps.name IN ({placeholders})
               AND ({"NOT EXISTS (SELECT 1 FROM match_player_stats x WHERE x.match_id = m.id AND x.is_bot = 1)" if not include_bots else "1=1"})
-              {mode_clause}{window_clause}
+              {mode_clause}{window_clause}{valid_match_sql(col="mps.match_id")}
             ORDER BY m.started_at DESC
         """, tuple(members)).fetchall()
 
@@ -6249,34 +6782,12 @@ def _clan_page_html(store, members: list[str], *, self_name: str | None = None,
           </tr>
         """)
 
-    # Combined SHOT heatmap: union of every member's goal-shot locations (where
-    # the club scores from). The merged TOUCH heatmap was a useless dense blob;
-    # shots are sparse + meaningful.
-    merged_shots = []
-    for nm in members:
-        sd = _lifetime_shot_data(store, nm)
-        merged_shots.extend(sd.get("ball_track") or [])
-    combined = {
-        "ball_track": merged_shots,
-        "svg": {"vb_w": 880, "vb_h": 380, "pitch_w": 800, "pitch_h": 320,
-                "pad_x": 40.0, "pad_y": 30.0},
-    }
-    heatmap_svg = _ball_heatmap_svg(combined, key="clan", exclude_center=False, legend_label="goals") if merged_shots else ""
-    heatmap_html = (
-        f"""
-          <div class="card" style="margin-top:14px">
-            <div class="section-title">
-              <span>Where the club scores from</span>
-              <span class="dim" style="text-transform:none;letter-spacing:0">
-                Shot location of {len(merged_shots)} goal{'s' if len(merged_shots) != 1 else ''}
-                across every match these {len(members)} players appeared in,
-                rotated so the club attacks &#8594; (right).
-              </span>
-            </div>
-            <div class="hm-wrap">{heatmap_svg}</div>
-          </div>
-        """ if heatmap_svg else ""
-    )
+    # Club maps: all members' marks together, each match flipped so the club
+    # attacks right. Same component as Compare and the player page.
+    heatmap_html = '<div style="margin-top:14px">' + _maps_block(
+        [("", _lifetime_maps(store, members, {cm["id"] for cm in clan_matches}))],
+        title="Club maps", key="club-maps",
+        scope_label=f"{len(clan_matches)} club matches") + '</div>'
 
     # Recent clan matches list (last 20).
     mvps_lookup = _match_mvp_lookup(store, [cm["id"] for cm in clan_matches[:20]])
@@ -6669,19 +7180,123 @@ _SIDEBAR_FILTER_JS = """<script>
 </script>"""
 
 
+_STORE = None  # set by make_app; lets page chrome read server settings
+
+
+def _stats_scope_note() -> str:
+    """Visible marker when the admin has set a stats start point, so nobody
+    mistakes a fresh count for missing history."""
+    try:
+        since = _STORE.get_stats_since() if _STORE is not None else None
+    except Exception:
+        since = None
+    if since is None:
+        return ""
+    iso = datetime.fromtimestamp(since).astimezone().isoformat()
+    return ('<p class="caption" style="margin:0 0 10px;opacity:.75">Counting stats since '
+            f'<time datetime="{iso}" data-mode="date">{html.escape(iso[:10])}</time></p>')
+
+
+# --- admin ------------------------------------------------------------------
+# One admin (the server owner). Enabled by CHUMSTATS_ADMIN_PASSWORD in .env; with
+# it unset every /admin route 404s. The session cookie is an HMAC of the password,
+# so changing the password logs every browser out.
+
+_ADMIN_COOKIE = "cs_admin"
+
+
+def _admin_password() -> str:
+    import os
+    return (os.environ.get("CHUMSTATS_ADMIN_PASSWORD") or "").strip()
+
+
+def _admin_token(pw: str) -> str:
+    import hashlib
+    import hmac
+    return hmac.new(pw.encode(), b"chumstats-admin-v1", hashlib.sha256).hexdigest()
+
+
+def _is_admin(request: Request) -> bool:
+    import hmac
+    pw = _admin_password()
+    got = request.cookies.get(_ADMIN_COOKIE) or ""
+    return bool(pw and got) and hmac.compare_digest(got, _admin_token(pw))
+
+
+def _admin_page_html(*, authed: bool, since: float | None = None,
+                     wrong: bool = False, saved: bool = False) -> str:
+    inp = ('height:38px;padding:0 12px;background:var(--bg);color:var(--text);'
+           'border:1px solid var(--border)')
+    if not authed:
+        warn = ('<p style="color:var(--bad);font-weight:600;margin:6px 0 0">'
+                'Wrong password.</p>' if wrong else "")
+        return _page_wrap("Admin", f"""
+          <h1>Admin</h1>{warn}
+          <form method="post" action="/admin/login" style="margin:18px 0;display:flex;gap:8px;max-width:380px">
+            <input type="password" name="pw" placeholder="Admin password" autofocus style="flex:1;{inp}">
+            <button type="submit" class="copy-btn" style="padding:0 18px">Log in</button>
+          </form>""", with_sidebar=False)
+    if since is None:
+        current = "<b>All time</b> &mdash; every stored match counts."
+        local_val = datetime.now().strftime("%Y-%m-%dT00:00")
+    else:
+        dt = datetime.fromtimestamp(since)
+        current = f"<b>{html.escape(dt.strftime('%b %-d, %Y %-I:%M %p'))}</b> (server time) onward."
+        local_val = dt.strftime("%Y-%m-%dT%H:%M")
+    ok = ('<p style="color:var(--good, #4c8);font-weight:600;margin:6px 0 0">Saved.</p>'
+          if saved else "")
+    return _page_wrap("Admin", f"""
+      <h1>Admin</h1>{ok}
+      <div class="card" style="margin-top:14px;max-width:680px">
+        <div class="section-title"><span>Stats start point</span></div>
+        <p style="margin:6px 0 12px">Every page, leaderboard and the Discord bot count
+        matches from: {current}<br><span class="caption">Older matches stay in the
+        database untouched &mdash; switch back to <i>All time</i> any time.</span></p>
+        <form method="post" action="/admin/stats-since" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+          <button type="submit" name="mode" value="today" class="copy-btn" style="padding:0 14px;height:38px">Start today</button>
+          <button type="submit" name="mode" value="now" class="copy-btn" style="padding:0 14px;height:38px">Start now</button>
+          <button type="submit" name="mode" value="all" class="copy-btn" style="padding:0 14px;height:38px">All time</button>
+        </form>
+        <form method="post" action="/admin/stats-since" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px">
+          <input type="datetime-local" name="since" value="{local_val}" required style="{inp}">
+          <button type="submit" name="mode" value="custom" class="copy-btn" style="padding:0 14px">Set custom start</button>
+        </form>
+      </div>
+      <form method="post" action="/admin/logout" style="margin-top:18px">
+        <button type="submit" class="copy-btn" style="padding:6px 14px">Log out</button>
+      </form>""", with_sidebar=False)
+
+
 def _page_wrap(title: str, body_html: str, *, status: int = 200, active: str = "",
                with_sidebar: bool = True, friend_mode: bool = False) -> str:
     """Common HTML chrome. Pages can pass with_sidebar=False to opt out of the
     global filter rail (used by /match/<id> which is a single-match snapshot)."""
     sidebar = _filter_sidebar(active, force_hidden=not with_sidebar)
     body_cls = "with-sidebar" if sidebar else "no-sidebar"
+    body_html = _stats_scope_note() + body_html
     main_html = f'<main class="page-main">{body_html}</main>' if sidebar else body_html
+    # Tab/search title: page first, brand last; the home page says what the site is.
+    page_title = ("Chumstats: Rocket League match stats" if title == "Home"
+                  else f"{title} - Chumstats")
+    meta_desc = ("Rocket League match stats for Chum and his friends: goals, boost, "
+                 "positioning and the story of every game.")
+    public_url = (os.environ.get("CHUMSTATS_PUBLIC_URL") or "").rstrip("/")
+    og_image = f"{public_url}/static/brand/chum-logo.png" if public_url else "/static/brand/chum-logo.png"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<title>Chumstats - {html.escape(title)}</title>
+<title>{html.escape(page_title)}</title>
+<meta name="description" content="{html.escape(meta_desc)}">
+<meta property="og:site_name" content="Chumstats">
+<meta property="og:title" content="{html.escape(page_title)}">
+<meta property="og:description" content="{html.escape(meta_desc)}">
+<meta property="og:image" content="{html.escape(og_image)}">
+<meta name="twitter:card" content="summary">
+<meta name="theme-color" content="#0a0d14">
 <link rel="icon" type="image/png" href="/static/brand/chum-logo.png">
-<link rel="preload" href="/static/fonts/bricolage-grotesque-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/static/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/static/fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/static/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
 <script>(function(){{try{{var t=localStorage.getItem('chumstats-theme')||((window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches)?'light':'dark');document.documentElement.setAttribute('data-theme',t);}}catch(e){{document.documentElement.setAttribute('data-theme','dark');}}}})();</script>
 {_STYLE_TAG}
@@ -6838,15 +7453,41 @@ def _nav(active: str = "", friend_mode: bool = False) -> str:
   </a>
   <div class="navlinks">{"".join(parts)}</div>
   <div class="nav-aside">
-    {"".join(util_parts)}
+    <div class="nav-utils" id="nav-utils">{"".join(util_parts)}</div>
     {live_pip}
     <button id="theme-toggle" type="button" aria-label="Toggle theme">
       <span class="theme-icon" id="theme-icon"></span>
       <span id="theme-label">Dark</span>
     </button>
+    <button id="nav-more" type="button" aria-label="More" aria-expanded="false" aria-controls="nav-utils">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+    </button>
   </div>
 </nav>
-'''
+''' + _NAV_MORE_SCRIPT
+
+_NAV_MORE_SCRIPT = """
+<script>
+(function () {
+  var nav = document.currentScript.previousElementSibling;
+  var btn = document.getElementById('nav-more');
+  if (!nav || !btn) return;
+  function set(open) {
+    nav.classList.toggle('more-open', open);
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+  btn.addEventListener('click', function (e) {
+    e.stopPropagation();
+    set(!nav.classList.contains('more-open'));
+  });
+  var menu = document.getElementById('nav-utils');
+  document.addEventListener('click', function (e) {
+    if (menu && !menu.contains(e.target)) set(false);
+  });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') set(false); });
+}());
+</script>
+"""
 
 _THEME_SCRIPT = """
 <script>
@@ -6888,16 +7529,29 @@ _STYLE_TAG = """
    interstitial on every navigation). Local woff2 loads in ~1ms over LAN, and
    the two primary faces are <link rel=preload>ed in the head, so pages paint
    in-font on the first frame with no swap. latin + latin-ext subsets only. */
+/* Inter for text and UI, Archivo (wide, heavy) for display type. */
 @font-face {
-  font-family: 'Bricolage Grotesque';
-  font-style: normal; font-weight: 500 800; font-stretch: 100%; font-display: swap;
-  src: url('/static/fonts/bricolage-grotesque-latin.woff2') format('woff2');
+  font-family: 'Inter';
+  font-style: normal; font-weight: 400 800; font-display: swap;
+  src: url('/static/fonts/inter-latin.woff2') format('woff2');
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 @font-face {
-  font-family: 'Bricolage Grotesque';
-  font-style: normal; font-weight: 500 800; font-stretch: 100%; font-display: swap;
-  src: url('/static/fonts/bricolage-grotesque-latin-ext.woff2') format('woff2');
+  font-family: 'Inter';
+  font-style: normal; font-weight: 400 800; font-display: swap;
+  src: url('/static/fonts/inter-latin-ext.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Archivo';
+  font-style: normal; font-weight: 100 900; font-stretch: 62% 125%; font-display: swap;
+  src: url('/static/fonts/archivo-latin.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Archivo';
+  font-style: normal; font-weight: 100 900; font-stretch: 62% 125%; font-display: swap;
+  src: url('/static/fonts/archivo-latin-ext.woff2') format('woff2');
   unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 @font-face {
@@ -6914,15 +7568,19 @@ _STYLE_TAG = """
 }
 
 :root {
-  --accent:        #ff7a18;
-  --accent-2:      #ff4d2d;
-  --accent-soft:   rgba(255, 122, 24, 0.12);
-  --accent-line:   rgba(255, 122, 24, 0.32);
+  /* Brand accent: chum blue. Team orange below stays orange (it is the game's team colour). */
+  --accent:        #248FD3;
+  --accent-2:      #4AA8E6;
+  --accent-hover:  #4AA8E6;
+  --accent-soft:   rgba(36, 143, 211, 0.14);
+  --accent-line:   rgba(36, 143, 211, 0.38);
+  --on-accent:     #0a0d14;
 
   --team-blue:     #2d7dff;
   --team-blue-soft:rgba(45, 125, 255, 0.14);
   --team-orng:     #ff7a18;
   --team-orng-soft:rgba(255, 122, 24, 0.14);
+  --team-orng-line:rgba(255, 122, 24, 0.32);
 
   --good:          #34d399;
   --bad:           #f87171;
@@ -6956,9 +7614,13 @@ _STYLE_TAG = """
   --text:          #0c1426;
   --text-dim:      #5a6577;
   --text-faint:    #95a0b3;
-  --accent:        #ea580c;
-  --accent-soft:   rgba(234, 88, 12, 0.10);
-  --accent-line:   rgba(234, 88, 12, 0.30);
+  --accent:        #1A74B0;
+  --accent-2:      #248FD3;
+  --accent-hover:  #155E90;
+  --accent-soft:   rgba(26, 116, 176, 0.10);
+  --accent-line:   rgba(26, 116, 176, 0.32);
+  --on-accent:     #ffffff;
+  --team-orng-line:rgba(234, 88, 12, 0.30);
   --good:          #16a34a;
   --bad:           #dc2626;
   --team-blue-soft:rgba(45, 125, 255, 0.12);
@@ -6970,15 +7632,15 @@ html, body {
   margin: 0; padding: 0;
   background: var(--bg);
   color: var(--text);
-  font-family: "Bricolage Grotesque", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 14.5px;
   line-height: 1.55;
-  letter-spacing: -0.005em;
+  letter-spacing: -0.011em;
+  font-feature-settings: "cv11", "ss03";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   transition: background 200ms ease, color 200ms ease;
   font-optical-sizing: auto;
-  font-variation-settings: "wdth" 96;
 }
 body { min-height: 100vh; }
 
@@ -7009,15 +7671,15 @@ h1, h2, h3 { text-wrap: balance; }
 .dim  { color: var(--text-dim); }
 .faint{ color: var(--text-faint); }
 
-/* Display headlines get Bricolage with a slightly narrower width axis
-   for a sturdier, more sport-tracker feel. */
+/* Display headlines: Archivo, wide and heavy, for a broadcast-scoreboard feel
+   next to the plain Inter text. */
 .display, h1, .page-head h1, .brand-name,
 .match-hero .team-name,
 .roster-head .roster-team,
 .section-title span:first-child {
-  font-family: "Bricolage Grotesque", ui-sans-serif, sans-serif;
-  font-optical-sizing: auto;
-  font-variation-settings: "wdth" 92;
+  font-family: "Archivo", "Inter", ui-sans-serif, sans-serif;
+  font-stretch: 112%;
+  letter-spacing: -0.01em;
 }
 
 /* Numeric chrome (scores, KPI values, team scores) lives in JetBrains Mono.
@@ -7037,6 +7699,11 @@ h1, h2, h3 { text-wrap: balance; }
 
 /* App shell + nav */
 .wrapper, .app-shell { max-width: 1680px; margin: 0 auto; padding: 0 24px 56px; }
+/* Decorative glows (the home hero) reach past the page edge; clip them so
+   phones never scroll sideways. clip, not hidden: keeps sticky headers working. */
+.wrapper { overflow-x: clip; }
+/* Long inline code (paths, URLs) wraps instead of pushing the page wide. */
+p code, li code { overflow-wrap: anywhere; }
 
 /* Page layout with optional left filter sidebar */
 .page-layout { display: block; }
@@ -7220,7 +7887,7 @@ svg.plat-ic { width: 15px; height: 15px; flex: 0 0 auto; }
     scrollbar-width: none;
   }
   .topnav > .navlinks::-webkit-scrollbar { height: 0; }
-  .topnav > .navlinks .navlink { flex: 0 0 auto; }
+  .topnav > .navlinks .navlink { flex: 1 0 auto; justify-content: center; }
 }
 .navlink:hover, .nav-link:hover { color: var(--text); background: var(--card); }
 .navlink.active, .nav-link.active {
@@ -7230,6 +7897,16 @@ svg.plat-ic { width: 15px; height: 15px; flex: 0 0 auto; }
 }
 
 .nav-aside { display: flex; align-items: center; gap: 10px; }
+.nav-utils { display: flex; align-items: center; gap: 1px; }
+#nav-more {
+  display: none; align-items: center; justify-content: center;
+  width: 34px; height: 34px; padding: 0;
+  background: var(--card); color: var(--text-dim);
+  border: 1px solid var(--border); border-radius: 0; cursor: pointer;
+  transition: all 150ms ease;
+}
+#nav-more:hover, .topnav.more-open #nav-more { color: var(--accent); border-color: var(--accent-line); }
+#nav-more svg { width: 16px; height: 16px; }
 #theme-toggle, .theme-toggle {
   display: inline-flex; align-items: center; gap: 8px;
   background: var(--card); color: var(--text-dim);
@@ -7264,6 +7941,25 @@ svg.plat-ic { width: 15px; height: 15px; flex: 0 0 auto; }
   100% { box-shadow: 0 0 0 0    rgba(52, 211, 153, 0.0);  }
 }
 .live-pip.off .dot { background: var(--text-faint); animation: none; }
+@media (max-width: 760px) {
+  /* Phones: "Get the client" / "How it works" fold into a small menu so the
+     top row is just brand on the left, two square buttons on the right. */
+  .topnav { position: relative; }
+  .topnav > .nav-aside { flex-wrap: nowrap; gap: 8px; }
+  #nav-more { display: inline-flex; }
+  #theme-toggle { width: 34px; height: 34px; padding: 0; justify-content: center; }
+  #theme-label { display: none; }
+  .nav-utils {
+    display: none;
+    position: absolute; top: 52px; right: 0; z-index: 50;
+    flex-direction: column; align-items: stretch;
+    min-width: 180px; padding: 6px;
+    background: var(--card); border: 1px solid var(--border);
+    box-shadow: 0 10px 28px rgba(0,0,0,.28);
+  }
+  .topnav.more-open .nav-utils { display: flex; }
+  .nav-utils .navlink { padding: 10px 12px; font-size: 13.5px; }
+}
 
 /* Page chrome */
 .page-head {
@@ -7335,10 +8031,13 @@ section, .card {
 }
 .chip.win,  .chip.good { color: var(--good); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.10); }
 .chip.loss, .chip.bad  { color: var(--bad);  border-color: rgba(248, 113, 113, 0.32); background: rgba(248, 113, 113, 0.08); }
+.match-hero .middle .hero-mvp { flex-wrap: wrap; justify-content: center; }
+.match-hero .middle .hero-mvp-name { max-width: none !important; white-space: normal !important; overflow: visible !important; overflow-wrap: anywhere; }
+.hero-mvp-note { display: block; flex-basis: 100%; text-align: center; margin-top: 2px; font-size: 11px; color: var(--text-faint); text-transform: none; letter-spacing: 0; font-weight: 500; }
 .chip.mvp,  .mvp       { color: var(--accent); border-color: var(--accent-line); background: var(--accent-soft); display: inline-flex; padding: 3px 8px; border-radius: 0; font-size: 10px; font-weight: 800; letter-spacing: 0.06em; }
 .chip.bot,  .tag       { color: var(--text-faint); border: 1px solid var(--border-strong); padding: 2px 6px; border-radius: 0; font-size: 9px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
 .chip.blue { color: var(--team-blue); border-color: rgba(45,125,255,0.35); background: var(--team-blue-soft); }
-.chip.orng { color: var(--team-orng); border-color: var(--accent-line);    background: var(--team-orng-soft); }
+.chip.orng { color: var(--team-orng); border-color: var(--team-orng-line);    background: var(--team-orng-soft); }
 
 /* Badges (W/L blocks beside score) */
 .badge {
@@ -7461,6 +8160,8 @@ table.history tr.match-row:hover { background: var(--card-hover); }
   overflow-x: auto;
   text-overflow: clip;
 }
+/* The club page's own title shows the whole name (11/23: "Ball Touch..."). */
+h1 .club-name { display: inline; max-width: none; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .row .vs-team {
   display: inline-block;
   max-width: 180px;
@@ -7990,7 +8691,7 @@ time { white-space: nowrap; }
   margin-left: 8px;
   font-size: 9px; font-weight: 800; letter-spacing: 0.14em;
   padding: 2px 6px; border-radius: 0;
-  background: var(--accent); color: #0a0d14;
+  background: var(--accent); color: var(--on-accent);
 }
 
 /* Per-player section - vertical full-width stack, one card per player.
@@ -8075,6 +8776,42 @@ time { white-space: nowrap; }
 /* Swappable section panes — only the active pane shows (a real SPA, not scroll). */
 .md-pane { display: none; }
 .md-pane.active { display: block; }
+.md-section { margin-top: 16px; }
+.md-section > .card + .card { margin-top: 16px; }
+.md-maps { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: stretch; }
+.md-maps > .card { margin: 0 !important; }
+.md-maps .goal-face { margin-top: 24px; }
+.md-maps > .card + .card { margin-top: 0; }
+@media (max-width: 900px) { .md-maps { grid-template-columns: minmax(0, 1fr); } }
+.map-sub { font-size: 12px; margin: -2px 0 10px; text-transform: none; letter-spacing: 0; }
+.map-pitch { width: 100%; }
+.gf-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.goal-face { width: 100%; height: auto; display: block; }
+.map-pitch svg { width: 100%; height: auto; display: block; }
+.gm-list { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.gm-item { display: grid; grid-template-columns: 22px minmax(0, 1fr); column-gap: 6px; font-size: 13px; }
+.gm-item > b, .gm-item > .dim { grid-column: 2; overflow-wrap: anywhere; }
+.gm-item > .gm-num + b { grid-column: 2; }
+#shotmap .gm-item { grid-template-columns: 22px minmax(0, 1fr); }
+#shotmap .gm-item > b { grid-column: 1; }
+@media (max-width: 600px) {
+  .roster-card table thead, .bs-table thead { display: none; }
+  .roster-card table, .roster-card tbody, .bs-table, .bs-table tbody { display: block; width: 100%; }
+  .roster-card table tr, .bs-table tr { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  .roster-card table td, .bs-table td { display: block; padding: 0 !important; border: 0 !important; text-align: left !important; }
+  .roster-card table td.player-cell, .bs-table td.player-cell { grid-column: 1 / -1; }
+  .roster-card table td.mvp-td:empty { display: none; }
+  .roster-card table td.mvp-td { grid-column: 1 / -1; }
+  .roster-card table td[data-label]::before, .bs-table td[data-label]::before {
+    content: attr(data-label); display: block; font-size: 10px; letter-spacing: 0.04em;
+    text-transform: uppercase; color: var(--text-faint); font-family: inherit; }
+  .bs-card .tscroll { overflow: visible; }
+}
+.gm-item b { color: inherit; }
+.gm-item.team-blue b { color: var(--team-blue); }
+.gm-item.team-orng b { color: var(--team-orng); }
+.gm-num { display: inline-flex; justify-content: center; min-width: 18px; font-weight: 800; color: var(--text-faint); }
 .md-rosters { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
 @media (max-width: 760px) { .md-rosters { grid-template-columns: 1fr; } }
 .mn-target, #timeline, #goalmap, .radar-card[id] { scroll-margin-top: 64px; }
@@ -8102,7 +8839,11 @@ time { white-space: nowrap; }
 .bs-table tr.team-orng .bs-sw { background: var(--team-orng); }
 .bs-table tr.team-blue td.player-cell { box-shadow: inset 3px 0 0 var(--team-blue); }
 .bs-table tr.team-orng td.player-cell { box-shadow: inset 3px 0 0 var(--team-orng); }
-.bs-tmap-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; }
+.bs-tmap-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 600px) { .bs-tmap-grid { grid-template-columns: minmax(0, 1fr); } }
+.bs-tmap svg { width: 100%; height: auto; display: block; }
+.pb-events.pb-events-full { max-height: none; overflow: visible; }
+.pb-events .pb-event, .gm-list li, .tp-list li, .rc-stat-line li { max-width: none; }
 .bs-tmap { border: 1px solid var(--accent-line); border-radius: 8px; padding: 6px; }
 .bs-tmap-name { font-size: 11px; font-weight: 600; margin-bottom: 4px; }
 .bs-tmap.team-blue .bs-tmap-name { color: var(--team-blue); }
@@ -8156,19 +8897,37 @@ td.rank, th.rank { color: var(--text-faint); font-weight: 600;
 .pp-head { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
 
 /* Us-vs-them compare block */
-.cmp-table { width: 100%; max-width: 420px; border-collapse: collapse; }
+.cmp-table { width: 100%; border-collapse: collapse; }
 .cmp-table th, .cmp-table td { padding: 6px 10px; }
 .cmp-table thead th { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
 .cmp-table thead th.team-blue { color: var(--team-blue); }
 .cmp-table thead th.team-orng { color: var(--team-orng); }
 .cmp-table .cmp-label { color: var(--text-faint); font-size: 13px; }
 .cmp-table tbody tr + tr td { border-top: 1px solid var(--accent-line); }
-.cmp-touch { margin-top: 12px; }
-.cmp-touch .cmp-pp-title { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-faint); margin-bottom: 6px; }
-.cmp-pp-row { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-bottom: 4px; }
-.cmp-pp-row.team-blue .cmp-pp { color: var(--team-blue); }
-.cmp-pp-row.team-orng .cmp-pp { color: var(--team-orng); }
-.cmp-pp { font-size: 12px; font-variant-numeric: tabular-nums; }
+/* Team comparison: table + Touch % side by side (equal halves) on wide
+   screens, stacked on phones. Touch %: one row per player, name never cut. */
+.cmp-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 32px; align-items: start; }
+@media (max-width: 820px) { .cmp-grid { grid-template-columns: minmax(0, 1fr); gap: 20px; } }
+.cmp-col { min-width: 0; }
+.cmp-sub { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--text-faint); padding: 6px 0 8px; }
+.tp-list { list-style: none; margin: 0; padding: 0; }
+.tp-row { display: grid; grid-template-columns: minmax(0, 12rem) minmax(0, 1fr) 5.5rem; gap: 12px; align-items: center; padding: 8px 0; }
+.tp-row + .tp-row { border-top: 1px solid var(--accent-line); }
+.tp-name { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; line-height: 1.25; }
+.tp-row.team-blue .tp-name { color: var(--team-blue); }
+.tp-row.team-orng .tp-name { color: var(--team-orng); }
+.tp-bar { display: block; height: 8px; background: var(--card-2); border: 1px solid var(--border); }
+.tp-fill { display: block; height: 100%; }
+.tp-row.team-blue .tp-fill { background: var(--team-blue); }
+.tp-row.team-orng .tp-fill { background: var(--team-orng); }
+.tp-val { font-size: 14px; font-weight: 700; text-align: right; white-space: nowrap; }
+.tp-n { font-weight: 400; color: var(--text-faint); }
+@media (max-width: 520px) {
+  .tp-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name val" "bar bar"; row-gap: 6px; }
+  .tp-name { grid-area: name; }
+  .tp-val { grid-area: val; }
+  .tp-bar { grid-area: bar; }
+}
 .radar-card .rc-adv { display: flex; flex-direction: column; gap: 16px; }
 .radar-card .rc-adv-section { display: flex; flex-direction: column; gap: 10px; }
 .radar-card .rc-adv-title {
@@ -8432,9 +9191,9 @@ td.rank, th.rank { color: var(--text-faint); font-weight: 600;
 .note::before {
   content: "i"; position: absolute; left: 14px; top: 14px;
   width: 14px; height: 14px; border-radius: 50%;
-  background: var(--accent); color: #0a0d14;
+  background: var(--accent); color: var(--on-accent);
   display: grid; place-items: center;
-  font-family: "Bricolage Grotesque", serif; font-weight: 800; font-size: 10px;
+  font-family: "Archivo", serif; font-weight: 800; font-size: 10px;
   font-style: italic;
 }
 .note b { color: var(--text); font-weight: 700; }
@@ -8480,6 +9239,20 @@ td.rank, th.rank { color: var(--text-faint); font-weight: 600;
 .players-table td:nth-child(1) { font-weight: 600; }
 .players-table .player-link { color: var(--text); text-decoration: none; border-bottom: 1px dotted var(--border); }
 .players-table .player-link:hover { color: var(--accent); border-color: var(--accent); }
+/* Phones: the stat block scrolled off-screen, so the page showed names only
+   (11/23 "the players page needs work"). Keep the columns that rank people. */
+@media (max-width: 600px) {
+  .players-table th:nth-child(3), .players-table td:nth-child(3),
+  .players-table th:nth-child(6), .players-table td:nth-child(6),
+  .players-table th:nth-child(8), .players-table td:nth-child(8),
+  .players-table th:nth-child(10), .players-table td:nth-child(10),
+  .players-table th:nth-child(9), .players-table td:nth-child(9),
+  .players-table th:nth-child(11), .players-table td:nth-child(11) { display: none; }
+  .players-table th, .players-table td { padding-left: 6px; padding-right: 6px; }
+  .players-wrap { padding: 12px 8px; }
+  .players-table td:nth-child(2) { max-width: 116px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .players-table .wl-pct { display: block; font-size: 11px; }
+}
 
 /* Overlay picker - single-column 4-row stack, each card spans the page */
 .overlay-grid {
@@ -8510,7 +9283,7 @@ td.rank, th.rank { color: var(--text-faint); font-weight: 600;
 }
 .overlay-preview {
   background:
-    radial-gradient(ellipse at center, rgba(255,122,24,0.04) 0%, transparent 60%),
+    radial-gradient(ellipse at center, rgba(36,143,211,0.05) 0%, transparent 60%),
     linear-gradient(135deg, #161a22 0%, #0b0f17 100%);
   border: 0; border-radius: 0;
   overflow: hidden; margin: 0;
@@ -8541,7 +9314,7 @@ td.rank, th.rank { color: var(--text-faint); font-weight: 600;
 }
 .copy-row code { color: var(--text-dim); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .copy-btn {
-  background: var(--accent); color: #0a0d14; border: none;
+  background: var(--accent); color: var(--on-accent); border: none;
   border-radius: 0; padding: 6px 12px; cursor: pointer;
   font-size: 11px; font-weight: 700; letter-spacing: 0.04em;
 }
@@ -8618,30 +9391,13 @@ p, li { max-width: 72ch; }
 .compare-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .compare-table col.compare-col-metric { width: 220px; }
 .compare-table col.compare-col-slot   { width: auto; }
-.compare-table col.compare-col-pro    { width: 110px; }
+@media (max-width: 600px) {
+  .compare-table col.compare-col-metric { width: 34%; }
+  .compare-table thead th, .compare-table tbody td { padding: 8px 6px !important; font-size: 12px; }
+  .compare-table thead th.compare-col { overflow-wrap: anywhere; word-break: break-word; white-space: normal; }
+  .compare-table td.compare-val { word-break: normal; overflow-wrap: anywhere; }
+}
 
-/* Pro benchmark column: text-only, italic, lower contrast — reads as a
-   reference, not a participating stat. */
-.compare-table th.compare-pro-col {
-  color: var(--text-dim);
-  font-style: italic;
-  font-size: 11px;
-  letter-spacing: 0;
-  text-transform: none;
-  border-left: 1px dashed var(--border-strong);
-  text-align: center;
-}
-.compare-table td.compare-pro-val {
-  text-align: center;
-  font-family: "JetBrains Mono", ui-monospace, monospace;
-  font-size: 12px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-dim);
-  font-style: italic;
-  border-left: 1px dashed var(--border-strong);
-}
-.compare-table td.compare-pro-val.dim { color: var(--text-faint); }
 .compare-table td.compare-totavg .compare-tot {
   font-size: 17px; font-weight: 800; line-height: 1.1;
 }
@@ -8892,11 +9648,10 @@ body.compact th, body.compact td { padding: 7px 10px; }
   min-width: 0;
 }
 .roster-card .roster-team > span:not(.roster-stripe):not(.chip) {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 320px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
+.roster-card .roster-team { flex-wrap: wrap; }
 
 /* Radar-card team accents: left border in team color */
 .radar-card.team-blue { border-left: 4px solid var(--team-blue); }
@@ -9260,7 +10015,7 @@ table.history th .rl-icon,
 /* Per-kind colors on the event row */
 .pb-event-goal .pb-event-tag,
 .pb-event-goal.team-blue .pb-event-tag { color: var(--team-blue); border-color: rgba(45,125,255,0.45); background: var(--team-blue-soft); }
-.pb-event-goal.team-orng .pb-event-tag { color: var(--team-orng); border-color: var(--accent-line); background: var(--team-orng-soft); }
+.pb-event-goal.team-orng .pb-event-tag { color: var(--team-orng); border-color: var(--team-orng-line); background: var(--team-orng-soft); }
 .pb-event-crossbar .pb-event-tag { color: var(--warn); border-color: rgba(251,191,36,0.4); background: rgba(251,191,36,0.10); }
 .pb-event-demo .pb-event-tag { color: var(--bad); border-color: rgba(248,113,113,0.4); background: rgba(248,113,113,0.10); }
 .pb-event-epic-save .pb-event-tag,
@@ -9320,6 +10075,92 @@ table.history th .rl-icon,
 /* Per-match touch spots: one marker per touch (overlap darkens, so density
    still reads) — clearer than a density heatmap on a single match's ~40 touches. */
 .tspot { fill: var(--accent); fill-opacity: 0.5; stroke: var(--bg-elev); stroke-width: 0.6; }
+
+/* ---- Field maps: one component (fieldmap.py) on Compare, Player, Clubs ---- */
+:root {
+  --fm-turf: #10201f; --fm-line: rgba(255,255,255,0.13); --fm-third: rgba(255,255,255,0.06);
+  --fm-own: rgba(255,255,255,0.28); --fm-dot: #5fb4ec; --fm-halo: rgba(95,180,236,0.16);
+}
+[data-theme="light"] {
+  --fm-turf: #eaf2ee; --fm-line: rgba(12,20,38,0.16); --fm-third: rgba(12,20,38,0.07);
+  --fm-own: rgba(12,20,38,0.30); --fm-dot: #1A74B0; --fm-halo: rgba(26,116,176,0.14);
+}
+.fm-card { margin-top: 16px; }
+.fm-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.fm-scope { color: var(--text-faint); font-weight: 500; text-transform: none; letter-spacing: 0; margin-left: 6px; }
+.fm-seg { flex-wrap: wrap; }
+/* Phones: the six map kinds as an even 3 x 2 grid, not a 4 + 2 wrap (11/23). */
+@media (max-width: 600px) {
+  .fm-seg { display: grid; grid-template-columns: repeat(3, 1fr); width: 100%; }
+  .fm-seg button { border-bottom: 1px solid var(--border); }
+  .fm-seg button:nth-child(3n) { border-right: 0; }
+  .fm-seg button:nth-last-child(-n+3) { border-bottom: 0; }
+}
+.fm-note { display: flex; justify-content: space-between; gap: 6px 16px; flex-wrap: wrap; color: var(--text-dim); font-size: 12.5px; margin: 10px 0 16px; }
+.fm-nts { color: var(--text-faint); font-size: 11.5px; }
+.fm-thirds { display: grid; grid-template-columns: repeat(3, 1fr); margin: 6px 4.55% 0; font-size: 11px; color: var(--text-faint); text-align: center; }
+.fm-thirds span { border-top: 2px solid var(--border); padding-top: 4px; }
+.fm-thirds b { color: var(--text); font-weight: 700; }
+.fm-grid { display: grid; grid-template-columns: minmax(0, 760px); justify-content: center; gap: 22px; }
+.fm-grid-multi { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 18px; }
+.fm-grid > .fm-col { min-width: 0; }
+.fm-who { font-weight: 700; font-size: 13px; margin-bottom: 8px; overflow-wrap: anywhere; }
+.fm-head { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px;
+  font-size: 11px; font-weight: 600; letter-spacing: 0.02em; color: var(--text-dim); margin-bottom: 6px; }
+.fm-head .fm-own, .fm-head .fm-blue { justify-self: start; }
+.fm-head .fm-opp, .fm-head .fm-orng { justify-self: end; }
+.fm-head .fm-opp { color: var(--accent); }
+.fm-head .fm-blue { color: var(--team-blue); }
+.fm-head .fm-orng { color: var(--team-orng); }
+.fm-head .fm-dir { color: var(--text); white-space: nowrap; }
+.fm-head .fm-dir b { color: var(--accent); font-size: 14px; margin-left: 2px; }
+.fm-svg { display: block; width: 100%; height: auto; }
+.fm-turf { fill: var(--fm-turf); stroke: var(--fm-line); stroke-width: 2; }
+.fm-line { stroke: var(--fm-line); stroke-width: 1.6; }
+.fm-third { stroke: var(--fm-third); stroke-width: 1.4; stroke-dasharray: 6 7; }
+.fm-spot { fill: var(--fm-line); }
+.fm-net-own { fill: var(--fm-own); }
+.fm-net-opp { fill: var(--accent); }
+.fm-net-blue { fill: var(--team-blue); }
+.fm-net-orng { fill: var(--team-orng); }
+.fm-halo { fill: var(--fm-halo); }
+.fm-dot { fill: var(--fm-dot); fill-opacity: 0.85; stroke: var(--card); stroke-width: 0.8; }
+.fm-dot.fm-t0 { fill: var(--team-blue); }
+.fm-dot.fm-t1 { fill: var(--team-orng); }
+.fm-num { fill: #fff; font-size: 12px; font-weight: 800; font-family: Inter, sans-serif; pointer-events: none; }
+.fm-goal-path { stroke: var(--fm-dot); stroke-opacity: 0.32; stroke-width: 1.3; }
+.fm-goal-cross { fill: var(--text); fill-opacity: 0.55; }
+.fm-pass line { stroke: var(--fm-dot); stroke-opacity: 0.5; stroke-linecap: round; }
+.fm-pass polygon { fill: var(--fm-dot); fill-opacity: 0.75; }
+.fm-pass:hover line { stroke-opacity: 1; }
+.fm-pass-dense line { stroke-opacity: 0.2; }
+.fm-pass-dense polygon { fill-opacity: 0.3; }
+.fm-foot { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+.fm-count { font-size: 12px; font-weight: 700; color: var(--text); }
+.fm-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-dim); }
+.fm-leg { display: inline-flex; align-items: center; gap: 6px; }
+.fm-sw { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--fm-dot); }
+.fm-sw-goal { background: var(--fm-dot); }
+.fm-sw-path { width: 14px; height: 2px; border-radius: 0; background: var(--fm-dot); opacity: 0.5; }
+.fm-sw-pass { width: 14px; height: 2px; border-radius: 0; background: var(--fm-dot); }
+.fm-sw-heat { width: 22px; height: 7px; border-radius: 0; background: linear-gradient(90deg, rgb(33,26,82), rgb(26,92,176) 26%, rgb(40,176,150) 50%, rgb(214,209,60) 70%, rgb(240,120,40) 86%, rgb(220,40,40)); }
+.fm-sw-none { display: none; }
+.fm-empty { padding: 34px 12px; text-align: center; color: var(--text-faint); font-size: 12.5px;
+  background: var(--fm-turf); border: 1px solid var(--border); }
+/* Compare: two layouts */
+.cmp-layout-bar { display: flex; justify-content: flex-end; margin-top: 14px; }
+.cmp-root[data-layout="side"] .cmp-stack { display: none; }
+.cmp-root[data-layout="stack"] .cmp-side { display: none; }
+.cmp-root[data-layout="stack"] .fm-grid-multi { grid-template-columns: minmax(0, 640px); justify-content: center; }
+.cmp-stack-sec { margin-top: 16px; padding-bottom: 6px; }
+.cmp-stack-scroll { overflow-x: auto; }
+.cmp-stack-table { width: 100%; }
+.cmp-stack-table th, .cmp-stack-table td { white-space: nowrap; padding: 8px 12px; }
+.cmp-stack-table thead th.num { text-align: right; font-size: 11px; color: var(--text-dim); font-weight: 600; }
+.cmp-stack-table td.compare-val { text-align: right; }
+.cmp-stack-name { text-align: left; font-weight: 700; text-transform: none; letter-spacing: 0; position: sticky; left: 0; background: var(--card); }
+/* Not tracked: a stat the live feed cannot give for this player */
+.nt { color: var(--text-faint); font-size: 11.5px; font-weight: 500; border-bottom: 1px dotted var(--text-faint); cursor: help; white-space: nowrap; }
 .hm-layer { mix-blend-mode: screen; }
 [data-theme="light"] .hm-layer { mix-blend-mode: multiply; }
 .hm-legend {
@@ -9374,11 +10215,8 @@ table.history th .rl-icon,
 }
 .dual-bar-foot > span {
   min-width: 0;
-  flex: 0 1 auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 50%;
+  flex: 0 1 50%;
+  overflow-wrap: anywhere;
 }
 .dual-bar-foot > span:last-child { text-align: right; }
 
@@ -10092,7 +10930,7 @@ _SPLASH_STYLE = """<style>
   content: ""; position: absolute; inset: -140px -30vw 0;
   background:
     radial-gradient(560px 340px at 50% 12%, var(--accent-soft), transparent 70%),
-    radial-gradient(900px 500px at 50% 0%, rgba(255, 77, 45, 0.05), transparent 75%);
+    radial-gradient(900px 500px at 50% 0%, rgba(36, 143, 211, 0.06), transparent 75%);
   pointer-events: none; z-index: -1;
 }
 .splash-hero { text-align: center; padding: 8px 0 44px; }
@@ -10101,14 +10939,15 @@ _SPLASH_STYLE = """<style>
   filter: drop-shadow(0 14px 34px rgba(4, 8, 18, 0.55));
 }
 .splash-hero h1 {
-  font-size: clamp(52px, 8.5vw, 108px);
+  font-size: clamp(44px, 8vw, 100px);
   font-weight: 800;
+  font-stretch: 118%;
   line-height: 0.95;
-  margin: 18px 0 14px;
-  letter-spacing: -0.035em;
+  margin: 18px 0 16px;
+  letter-spacing: -0.03em;
 }
 .splash-tagline {
-  color: var(--muted, #9aa3b2); max-width: 52ch; margin: 0 auto 30px;
+  color: var(--text-dim); max-width: 52ch; margin: 0 auto 30px;
   font-size: 17px; line-height: 1.55; text-wrap: balance;
 }
 .splash-cta { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
@@ -10120,14 +10959,14 @@ _SPLASH_STYLE = """<style>
 .splash-cta a:hover { transform: translateY(-1px); }
 .splash-cta a:active { transform: translateY(0) scale(.98); }
 .splash-cta .btn-primary {
-  background: var(--accent, #ff7a18); color: #0a0d14;
-  box-shadow: 0 8px 24px -10px var(--accent-line, rgba(255,122,24,.32));
+  background: var(--accent); color: var(--on-accent);
+  box-shadow: 0 8px 24px -10px var(--accent-line);
 }
-.splash-cta .btn-primary:hover { box-shadow: 0 12px 30px -10px var(--accent-line, rgba(255,122,24,.45)); }
-.splash-cta .btn-ghost { border: 1px solid var(--accent-line, rgba(255,122,24,.32)); color: var(--text, #e8edf6); }
-.splash-cta .btn-ghost:hover { background: var(--accent-soft, rgba(255,122,24,.12)); }
+.splash-cta .btn-primary:hover { background: var(--accent-hover); box-shadow: 0 12px 30px -10px var(--accent-line); }
+.splash-cta .btn-ghost { border: 1px solid var(--accent-line); color: var(--text, #e8edf6); }
+.splash-cta .btn-ghost:hover { background: var(--accent-soft); }
 .splash-friends { margin-top: 8px; }
-.splash-friends h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .09em; color: var(--muted, #9aa3b2); margin: 0 0 14px; }
+.splash-friends h2 { font-family: "Inter", ui-sans-serif, sans-serif; font-stretch: 100%; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .09em; color: var(--text-dim); margin: 0 0 14px; }
 .splash-chips { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; }
 .splash-chip {
   display: flex; flex-direction: column; gap: 4px; padding: 16px 18px;
@@ -10137,17 +10976,16 @@ _SPLASH_STYLE = """<style>
   transition: border-color .18s ease, transform .18s ease, box-shadow .18s ease;
 }
 .splash-chip:hover {
-  border-color: var(--accent, #ff7a18);
+  border-color: var(--accent);
   transform: translateY(-2px);
   box-shadow: 0 14px 30px -18px rgba(4, 8, 18, 0.9);
 }
 .splash-chip:active { transform: translateY(0); }
-.splash-chip.self { border-color: var(--accent-line, rgba(255,122,24,.45)); }
+.splash-chip.self { border-color: var(--accent-line); }
 .splash-chip-name { font-weight: 700; font-size: 16px; }
 .splash-chip-meta {
-  font-size: 12.5px; color: var(--muted, #9aa3b2);
-  font-family: "JetBrains Mono", ui-monospace, monospace;
-  font-feature-settings: "tnum";
+  font-size: 13px; color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
 }
 @media (prefers-reduced-motion: reduce) {
   .splash-cta a, .splash-chip { transition: none; }

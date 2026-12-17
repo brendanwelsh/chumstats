@@ -226,7 +226,9 @@ def build_analytics(s: MatchSummary, *,
         a.movement_block.lines.extend([
             MetricLine("Avg speed",   f"{me.avg_speed:.1f}",           f"max {me.speed_max:.1f}"),
             MetricLine("Supersonic",  f"{me.pct_supersonic * 100:.0f}%", ""),
-            MetricLine("Time in air", f"{me.pct_in_air * 100:.0f}%", ""),
+            # 0 in-air ticks = the feed never sent explicit false ground/wall
+            # flags, i.e. air time was not recorded: dash, never "0%".
+            MetricLine("Time in air", (f"{me.pct_in_air * 100:.0f}%" if me.ticks_in_air else "—"), ""),
             MetricLine("Time on wall", f"{me.pct_on_wall * 100:.0f}%", ""),
             MetricLine("Time on ground", f"{me.pct_on_ground * 100:.0f}%", ""),
         ])
@@ -487,14 +489,16 @@ def build_dashboard(store, *, primary_id: str | None = None,
             # so they total 100% (some ticks lack a clean position classification,
             # which otherwise left them at e.g. 72/19/5 = 97%). Supersonic is a
             # speed state (independent of position) so it stays vs total ticks.
-            pos_ticks = ((row["ticks_ground"] or 0) + (row["ticks_air"] or 0)
-                         + (row["ticks_wall"] or 0)) or 1
+            # Air not recorded (0 ticks): shares of all sampled ticks, air = dash.
+            pos_ticks = (((row["ticks_ground"] or 0) + (row["ticks_air"] or 0)
+                          + (row["ticks_wall"] or 0)) if row["ticks_air"] else ticks) or 1
             d.movement.lines.extend([
                 MetricLine("Avg speed", f"{(row['speed_sum'] or 0) / ticks:.1f} km/h",
                            f"max {row['speed_max'] or 0:.1f} km/h"),
                 MetricLine("Supersonic", _pct(row["ticks_super"] or 0, ticks, 1),
                            "share of play at top speed"),
-                MetricLine("In air",     _pct(row["ticks_air"] or 0, pos_ticks, 1), ""),
+                MetricLine("In air",     (_pct(row["ticks_air"], pos_ticks, 1)
+                                          if row["ticks_air"] else "—"), ""),
                 MetricLine("On wall",    _pct(row["ticks_wall"] or 0, pos_ticks, 1), ""),
                 MetricLine("On ground",  _pct(row["ticks_ground"] or 0, pos_ticks, 1), ""),
                 MetricLine("BPM", f"{(row['boost_used'] or 0) / (ticks / 30 / 60):.0f}",
@@ -664,6 +668,11 @@ class ComparisonResult:
     rows: list[CompareRow] = field(default_factory=list)
 
 
+# Share of the match's best-tracked player's ticks a row needs before its
+# movement/boost numbers count (see _lifetime_row).
+COVERAGE_MIN = 0.8
+
+
 def _lifetime_row(con, primary_id: str | None, name: str | None,
                   *, mode_filter: int | None = None,
                   window_days: int | None = None,
@@ -710,18 +719,26 @@ def _lifetime_row(con, primary_id: str | None, name: str | None,
             SUM(demos)    AS demos,
             SUM(score)    AS score,
             SUM(touches)  AS touches,
-            SUM(ticks_total)       AS ticks,
-            SUM(ticks_on_wall)     AS ticks_wall,
-            SUM(ticks_in_air)      AS ticks_air,
-            SUM(ticks_on_ground)   AS ticks_ground,
-            SUM(ticks_supersonic)  AS ticks_super,
-            SUM(ticks_boosting)    AS ticks_boosting,
-            SUM(ticks_zero_boost)  AS ticks_zero,
-            SUM(ticks_full_boost)  AS ticks_full,
-            SUM(speed_sum)         AS speed_sum,
-            MAX(speed_max)         AS speed_max,
-            SUM(boost_used)        AS boost_used
-        FROM match_player_stats mps
+            -- Movement/boost only from matches where the feed tracked this
+            -- player for (nearly) the whole game. The game sends car state for
+            -- the recording player and teammates; opponents arrive only in
+            -- scraps, which would skew their percentages.
+            SUM(cov)                                         AS tracked_matches,
+            SUM(CASE WHEN cov THEN ticks_total ELSE 0 END)      AS ticks,
+            SUM(CASE WHEN cov THEN ticks_on_wall ELSE 0 END)    AS ticks_wall,
+            SUM(CASE WHEN cov THEN ticks_in_air ELSE 0 END)     AS ticks_air,
+            SUM(CASE WHEN cov THEN ticks_on_ground ELSE 0 END)  AS ticks_ground,
+            SUM(CASE WHEN cov THEN ticks_supersonic ELSE 0 END) AS ticks_super,
+            SUM(CASE WHEN cov THEN ticks_boosting ELSE 0 END)   AS ticks_boosting,
+            SUM(CASE WHEN cov THEN ticks_zero_boost ELSE 0 END) AS ticks_zero,
+            SUM(CASE WHEN cov THEN ticks_full_boost ELSE 0 END) AS ticks_full,
+            SUM(CASE WHEN cov THEN speed_sum ELSE 0 END)        AS speed_sum,
+            MAX(CASE WHEN cov THEN speed_max ELSE 0 END)        AS speed_max,
+            SUM(CASE WHEN cov THEN boost_used ELSE 0 END)       AS boost_used
+        FROM (SELECT x.*, (x.ticks_total > 0 AND x.ticks_total >= 
+                  {COVERAGE_MIN} * (SELECT MAX(y.ticks_total) FROM match_player_stats y
+                                    WHERE y.match_id = x.match_id)) AS cov
+              FROM match_player_stats x) mps
         JOIN matches m ON m.id = mps.match_id
         WHERE mps.{where}{extras}
     """, params).fetchone()
@@ -828,13 +845,15 @@ def build_comparison(store, a_primary_id: str | None = None, a_name: str | None 
             (b.get("ticks_super") or 0) / b_ticks if b_ticks else None, kind="pct")
         # Ground/air/wall partition POSITION time → normalise to their own sum so
         # the three total 100% (unclassified ticks otherwise leave them short).
-        a_pos = ((a.get("ticks_ground") or 0) + (a.get("ticks_air") or 0)
-                 + (a.get("ticks_wall") or 0)) or 1
-        b_pos = ((b.get("ticks_ground") or 0) + (b.get("ticks_air") or 0)
-                 + (b.get("ticks_wall") or 0)) or 1
+        # Air not recorded (0 in-air ticks) -> None (dash) and ground/wall as
+        # shares of all sampled ticks.
+        a_pos = (((a.get("ticks_ground") or 0) + (a.get("ticks_air") or 0)
+                  + (a.get("ticks_wall") or 0)) if a.get("ticks_air") else a_ticks) or 1
+        b_pos = (((b.get("ticks_ground") or 0) + (b.get("ticks_air") or 0)
+                  + (b.get("ticks_wall") or 0)) if b.get("ticks_air") else b_ticks) or 1
         add_adv("In air %",
-            (a.get("ticks_air") or 0) / a_pos if a_ticks else None,
-            (b.get("ticks_air") or 0) / b_pos if b_ticks else None, kind="pct")
+            a["ticks_air"] / a_pos if (a_ticks and a.get("ticks_air")) else None,
+            b["ticks_air"] / b_pos if (b_ticks and b.get("ticks_air")) else None, kind="pct")
         add_adv("On wall %",
             (a.get("ticks_wall") or 0) / a_pos if a_ticks else None,
             (b.get("ticks_wall") or 0) / b_pos if b_ticks else None, kind="pct")
