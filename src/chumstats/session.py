@@ -258,6 +258,10 @@ class MatchAggregator:
         # Derived per-player accumulators keyed by primary_id (fall back to name).
         self._lines: dict[str, PlayerLine] = {}
         self._last_boost: dict[str, int] = {}
+        # Air-tick bookkeeping: players whose payload has carried a ground/wall
+        # flag, and ticks with neither flag seen before that first flag.
+        self._ground_flag_seen: set[str] = set()
+        self._pending_air: dict[str, int] = {}
 
         # Ball touch events for heatmap.
         self._ball_touches: list[BallTouch] = []
@@ -473,13 +477,23 @@ class MatchAggregator:
                 line.ticks_on_wall += 1
             elif p.is_on_ground:
                 line.ticks_on_ground += 1
-            elif p.has_car and not p.is_on_ground and not p.is_on_wall:
-                # The Stats API OMITS a boolean when it is false, so "in the air"
-                # is a tick where the car exists (bHasCar) and neither bOnGround
-                # nor bOnWall was sent. The old rule waited for an explicit
-                # bOnGround=false that never arrives, so air was always 0.
-                # Ticks without bHasCar (lean/partial payloads) never count.
+            # The Stats API OMITS a boolean when it is false, and a wall contact
+            # also arrives as bOnGround=true. So a tick with neither flag is in
+            # the air (air = total - ground - wall), the same rule
+            # store.backfill_air_ticks applies to the stored match, so the live
+            # Discord post and overlay agree with the database.
+            if p.is_on_wall or p.is_on_ground:
+                if key not in self._ground_flag_seen:
+                    # First flag proves this payload carries ground/wall info:
+                    # earlier flagless ticks were air too.
+                    self._ground_flag_seen.add(key)
+                    line.ticks_in_air += self._pending_air.pop(key, 0)
+            elif p.has_car or key in self._ground_flag_seen:
                 line.ticks_in_air += 1
+            else:
+                # Lean payload so far (no bHasCar, never a ground/wall flag):
+                # hold the tick; it only counts if a flag shows up later.
+                self._pending_air[key] = self._pending_air.get(key, 0) + 1
 
             if p.speed is not None:
                 line.speed_sum += p.speed

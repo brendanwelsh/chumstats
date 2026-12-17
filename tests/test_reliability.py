@@ -99,13 +99,13 @@ def test_session_counts_air_when_feed_omits_false_booleans():
         {**base, "bHasCar": True, "bOnGround": True, "bOnWall": True},  # wall
         {**base, "bHasCar": True},                                     # air
         {**base, "bHasCar": True},                                     # air
-        {**base},                                                      # no car flag: not air
+        {**base},                                                      # flags seen earlier, none now: air (stored rule)
     ]
     for p in seq:
         e, raw, parsed = _tick([p])
         agg.handle(e, parsed, raw=raw)
     line = next(iter(agg._lines.values()))
-    assert (line.ticks_on_ground, line.ticks_on_wall, line.ticks_in_air) == (1, 1, 2)
+    assert (line.ticks_on_ground, line.ticks_on_wall, line.ticks_in_air) == (1, 1, 3)
     assert line.ticks_total == 5
 
 
