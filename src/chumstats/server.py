@@ -687,7 +687,10 @@ def make_app(broadcaster: Broadcaster, *, store=None,
     @app.get("/overlay")
     async def overlay_picker(request: Request):
         host = request.headers.get("host", "127.0.0.1:5050")
-        return HTMLResponse(_overlay_picker_html(host, friend_mode=friend_mode))
+        # Behind the tunnel the app sees http; the visitor's scheme is in the header.
+        scheme = request.headers.get("x-forwarded-proto") or request.url.scheme
+        return HTMLResponse(_overlay_picker_html(
+            host, scheme="https" if scheme == "https" else "http", friend_mode=friend_mode))
 
     @app.get("/overlay/{mode}")
     async def overlay_mode(mode: str):
@@ -1604,9 +1607,10 @@ def _lifetime_touch_data(store, name: str | None, match_ids: set | None = None) 
     touches: list[dict] = []
     thirds = {"def": 0, "neu": 0, "off": 0}
     seen_matches: set[str] = set()
+    playbacks = _cached_playbacks(store, team_by_match)
     for mid, team in team_by_match.items():
         team = team if team in (0, 1) else 0
-        pb = _cached_playback(store, mid)
+        pb = playbacks[mid]
         if not pb:
             continue
         for bh in _drop_kickoff_scramble(pb.get("ball_track") or []):
@@ -1643,18 +1647,24 @@ def _lifetime_touch_data(store, name: str | None, match_ids: set | None = None) 
 _PLAYBACK_CACHE: dict[tuple, dict] = {}
 
 
-def _cached_playback(store, match_id: str) -> dict | None:
+def _cached_playbacks(store, match_ids) -> dict[str, dict | None]:
+    """_cached_playback for many matches over ONE connection. A connection per
+    match (pragmas, scoped views, close) cost a career page several seconds."""
+    with store._conn() as con:
+        return {mid: _cached_playback(store, con, mid) for mid in match_ids}
+
+
+def _cached_playback(store, con, match_id: str) -> dict | None:
     """_build_playback_data for one match, cached on (db, match, last raw id) so
     lifetime maps don't re-parse unchanged matches on every page view."""
-    with store._conn() as con:
-        m = con.execute("SELECT started_at, team0_name, team1_name FROM matches WHERE id = ?",
-                        (match_id,)).fetchone()
-        if not m:
-            return None
-        last_id = con.execute("SELECT MAX(id) FROM raw_events WHERE match_id = ?",
-                              (match_id,)).fetchone()[0]
-        ex = con.execute("SELECT duration_seconds FROM match_extras WHERE match_id = ?",
-                         (match_id,)).fetchone()
+    m = con.execute("SELECT started_at, team0_name, team1_name FROM matches WHERE id = ?",
+                    (match_id,)).fetchone()
+    if not m:
+        return None
+    last_id = con.execute("SELECT MAX(id) FROM raw_events WHERE match_id = ?",
+                          (match_id,)).fetchone()[0]
+    ex = con.execute("SELECT duration_seconds FROM match_extras WHERE match_id = ?",
+                     (match_id,)).fetchone()
     key = (getattr(store, "db_path", ""), match_id, last_id)
     pb = _PLAYBACK_CACHE.get(key)
     if pb is None:
@@ -1685,11 +1695,13 @@ def _lifetime_spot_data(store, name: str | None, match_ids: set | None, kind: st
     cx = svg["pad_x"] + svg["pitch_w"] / 2
     cy = svg["pad_y"] + svg["pitch_h"] / 2
     seen = set()
+    playbacks = _cached_playbacks(store, {r["match_id"] for r in rows
+                                          if match_ids is None or r["match_id"] in match_ids})
     for r in rows:
         mid = r["match_id"]
         if match_ids is not None and mid not in match_ids:
             continue
-        pb = _cached_playback(store, mid)
+        pb = playbacks[mid]
         if not pb:
             continue
         if kind == "goals":
@@ -1834,11 +1846,13 @@ def _lifetime_maps(store, names, match_ids: set | None = None) -> dict:
             rows = con.execute(
                 "SELECT match_id, team_num FROM match_player_stats WHERE name = ?",
                 (nm,)).fetchall()
+        playbacks = _cached_playbacks(store, {r["match_id"] for r in rows
+                                              if match_ids is None or r["match_id"] in match_ids})
         for r in rows:
             mid = r["match_id"]
             if match_ids is not None and mid not in match_ids:
                 continue
-            pb = _cached_playback(store, mid)
+            pb = playbacks[mid]
             if not pb:
                 continue
             seen.add(mid)
@@ -4211,19 +4225,19 @@ _LIVE_JS = r"""
       return ''
         + '<tr>'
         +   '<td class="player-cell">' + nameHtml + you + bot + sup + '</td>'
-        +   '<td class="num tnum"><b>' + (p.score || 0) + '</b></td>'
-        +   '<td class="num tnum">' + (p.goals || 0) + '</td>'
-        +   '<td class="num tnum">' + (p.assists || 0) + '</td>'
-        +   '<td class="num tnum">' + (p.saves || 0) + '</td>'
-        +   '<td class="num tnum">' + (p.shots || 0) + '</td>'
-        +   '<td class="num tnum">' + (p.demos || 0) + '</td>'
-        +   '<td class="num tnum">' + (p.touches || 0) + '</td>'
-        +   '<td class="live-boost-cell">'
+        +   '<td class="num tnum" data-label="Score"><b>' + (p.score || 0) + '</b></td>'
+        +   '<td class="num tnum" data-label="Goals">' + (p.goals || 0) + '</td>'
+        +   '<td class="num tnum" data-label="Assists">' + (p.assists || 0) + '</td>'
+        +   '<td class="num tnum" data-label="Saves">' + (p.saves || 0) + '</td>'
+        +   '<td class="num tnum" data-label="Shots">' + (p.shots || 0) + '</td>'
+        +   '<td class="num tnum" data-label="Demos">' + (p.demos || 0) + '</td>'
+        +   '<td class="num tnum" data-label="Touches">' + (p.touches || 0) + '</td>'
+        +   '<td class="live-boost-cell" data-label="Boost">'
         +     '<div class="live-boost-bar"><div class="live-boost-fill" style="width:' + boostBarWidth + '%"></div></div>'
         +     '<span class="tnum">' + boostPct + '</span>'
         +   '</td>'
-        +   '<td class="num tnum dim">' + speed + '</td>'
-        +   '<td class="dim live-pos-cell">' + posTag + '</td>'
+        +   '<td class="num tnum dim" data-label="Speed">' + speed + '</td>'
+        +   '<td class="dim live-pos-cell" data-label="Position">' + posTag + '</td>'
         + '</tr>';
     }).join('');
     return ''
@@ -4251,14 +4265,14 @@ _LIVE_JS = r"""
       +     '</tr></thead>'
       +     '<tbody>' + rows
       +       '<tr class="total-row">'
-      +         '<td>Team total</td>'
-      +         '<td class="num tnum">' + totals.score + '</td>'
-      +         '<td class="num tnum">' + totals.goals + '</td>'
-      +         '<td class="num tnum">' + totals.assists + '</td>'
-      +         '<td class="num tnum">' + totals.saves + '</td>'
-      +         '<td class="num tnum">' + totals.shots + '</td>'
-      +         '<td class="num tnum">' + totals.demos + '</td>'
-      +         '<td class="num tnum">' + totals.touches + '</td>'
+      +         '<td class="player-cell">Team total</td>'
+      +         '<td class="num tnum" data-label="Score">' + totals.score + '</td>'
+      +         '<td class="num tnum" data-label="Goals">' + totals.goals + '</td>'
+      +         '<td class="num tnum" data-label="Assists">' + totals.assists + '</td>'
+      +         '<td class="num tnum" data-label="Saves">' + totals.saves + '</td>'
+      +         '<td class="num tnum" data-label="Shots">' + totals.shots + '</td>'
+      +         '<td class="num tnum" data-label="Demos">' + totals.demos + '</td>'
+      +         '<td class="num tnum" data-label="Touches">' + totals.touches + '</td>'
       +         '<td></td><td></td><td></td>'
       +       '</tr>'
       +     '</tbody>'
@@ -7233,7 +7247,7 @@ def _admin_page_html(*, authed: bool, since: float | None = None,
         return _page_wrap("Admin", f"""
           <h1>Admin</h1>{warn}
           <form method="post" action="/admin/login" style="margin:18px 0;display:flex;gap:8px;max-width:380px">
-            <input type="password" name="pw" placeholder="Admin password" autofocus style="flex:1;{inp}">
+            <input type="password" name="pw" aria-label="Admin password" placeholder="Admin password" autofocus style="flex:1;{inp}">
             <button type="submit" class="copy-btn" style="padding:0 18px">Log in</button>
           </form>""", with_sidebar=False)
     if since is None:
@@ -7309,6 +7323,7 @@ def _page_wrap(title: str, body_html: str, *, status: int = 200, active: str = "
   </div>
 </div>
 {_THEME_SCRIPT}
+{_ROW_LINK_SCRIPT}
 {_LOCAL_TIME_SCRIPT}
 {_SIDEBAR_FILTER_JS}
 </body></html>"""
@@ -7385,7 +7400,7 @@ def _download_page_html(*, ready: bool, wrong: bool) -> str:
       into this site. Enter the password whoever runs the server gave you.</p>
       {warn}
       <form method="get" action="/download" style="margin:18px 0;display:flex;gap:8px;max-width:380px">
-        <input type="password" name="pw" placeholder="Password" autofocus
+        <input type="password" name="pw" aria-label="Password" placeholder="Password" autofocus
                style="flex:1;height:38px;padding:0 12px;background:var(--bg);color:var(--text);border:1px solid var(--border)">
         <button type="submit" class="copy-btn" style="padding:0 18px">Download</button>
       </form>
@@ -7485,6 +7500,24 @@ _NAV_MORE_SCRIPT = """
     if (menu && !menu.contains(e.target)) set(false);
   });
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') set(false); });
+}());
+</script>
+"""
+
+# Table rows that open a page on click are links for the keyboard too.
+_ROW_LINK_SCRIPT = """
+<script>
+(function () {
+  function wire() {
+    document.querySelectorAll('tr[onclick]').forEach(function (tr) {
+      tr.tabIndex = 0;
+      tr.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && e.target === tr) tr.click();
+      });
+    });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wire);
+  else wire();
 }());
 </script>
 """
@@ -7613,7 +7646,7 @@ _STYLE_TAG = """
   --border-strong: rgba(15, 23, 42, 0.16);
   --text:          #0c1426;
   --text-dim:      #5a6577;
-  --text-faint:    #95a0b3;
+  --text-faint:    #667085;
   --accent:        #1A74B0;
   --accent-2:      #248FD3;
   --accent-hover:  #155E90;
@@ -8801,7 +8834,9 @@ time { white-space: nowrap; }
     gap: 6px 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
   .roster-card table td, .bs-table td { display: block; padding: 0 !important; border: 0 !important; text-align: left !important; }
   .roster-card table td.player-cell, .bs-table td.player-cell { grid-column: 1 / -1; }
-  .roster-card table td.mvp-td:empty { display: none; }
+  .roster-card table td.mvp-td:empty, .roster-card table .total-row td:empty { display: none; }
+  .roster-card .live-boost-cell { min-width: 0; }
+  .roster-card .live-boost-cell .live-boost-bar { min-width: 0; }
   .roster-card table td.mvp-td { grid-column: 1 / -1; }
   .roster-card table td[data-label]::before, .bs-table td[data-label]::before {
     content: attr(data-label); display: block; font-size: 10px; letter-spacing: 0.04em;
@@ -8866,6 +8901,15 @@ td.rank, th.rank { color: var(--text-faint); font-weight: 600;
 /* History results table: keep the score tight + a venue (Arena) column so the
    row doesn't have a dead gap between the score and the stat columns. */
 .history .score-cell { width: 168px; }
+@media (max-width: 600px) {
+  /* The whole score fits beside the date; arena, mode and MVP scroll in. */
+  .history .row td.score-cell, .history .match-row td.score-cell { width: auto; min-width: 0; }
+  .history .vs-line { grid-template-columns: minmax(48px, auto) 22px 18px 22px minmax(48px, auto); gap: 4px; width: max-content; }
+  .history .vs-line .vs-team { max-width: 96px; }
+  /* Averages vs the field: give the bar the room the fixed columns took. */
+  .skill-card .section-title { display: block; }
+  .skill-row { grid-template-columns: 58px 1fr 58px; }
+}
 .history .arena-cell { color: var(--text-faint); white-space: nowrap; font-size: 12.5px; }
 /* Player-profile quick nav to subject-parameterized pages. */
 .profile-links { display: flex; gap: 6px; margin: 4px 0 12px; flex-wrap: wrap; }
@@ -11037,7 +11081,7 @@ def _splash_html(store, self_primary_id: str | None = None) -> str:
     return _page_wrap("Home", body, active="", with_sidebar=False)
 
 
-def _overlay_picker_html(host: str, friend_mode: bool = False) -> str:
+def _overlay_picker_html(host: str, scheme: str = "http", friend_mode: bool = False) -> str:
     """Picker page with LIVE iframe previews + copy URLs for each overlay mode."""
     # host comes from the request Host header; escape it before it goes into the
     # preview URLs (a proxy usually normalizes Host, but don't reflect it raw).
@@ -11058,7 +11102,7 @@ def _overlay_picker_html(host: str, friend_mode: bool = False) -> str:
     ]
     cards = []
     for mode, title, desc, size, place, prev_h in modes:
-        url = f"http://{host}/overlay/{mode}"
+        url = f"{scheme}://{host}/overlay/{mode}"
         card_height = max(prev_h + 60, 220)
         cards.append(f"""
           <div class="overlay-card" style="min-height:{card_height}px">
@@ -11104,11 +11148,18 @@ def _overlay_picker_html(host: str, friend_mode: bool = False) -> str:
           btn.addEventListener('click', function() {{
             var code = document.getElementById(btn.dataset.target);
             if (!code) return;
-            navigator.clipboard.writeText(code.textContent.trim()).then(function() {{
+            function done() {{
               btn.classList.add('copied');
               btn.textContent = 'Copied!';
               setTimeout(function() {{ btn.classList.remove('copied'); btn.textContent = 'Copy'; }}, 1400);
-            }});
+            }}
+            // navigator.clipboard only exists on https and localhost; the LAN page is plain http.
+            function select() {{
+              getSelection().selectAllChildren(code);
+              if (document.execCommand('copy')) done();
+            }}
+            if (navigator.clipboard) navigator.clipboard.writeText(code.textContent.trim()).then(done, select);
+            else select();
           }});
         }});
       </script>
