@@ -108,6 +108,7 @@ body { width: 100%; padding: 8px; }
 .bh-score-0 { color: var(--team-0); }
 .bh-score-1 { color: var(--team-1); }
 .bh-clock {
+  white-space: nowrap;
   display: flex; align-items: center; gap: 6px;
   color: var(--text-dim);
   font-size: 13px; font-weight: 600;
@@ -246,10 +247,9 @@ body { width: 100%; padding: 8px; }
   background: var(--bar-bg);
   border: 1px solid var(--line);
   border-radius: 10px;
-  padding: 8px 14px;
-  display: flex !important;   /* override below */
-  align-items: center;
-  gap: 14px;
+  padding: 3px 14px;
+  flex-direction: column;     /* name over the line: side by side cut the name to one letter */
+  align-items: flex-start;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   font-variant-numeric: tabular-nums;
@@ -258,7 +258,7 @@ body { width: 100%; padding: 8px; }
 .me-name {
   font-weight: 700;
   color: var(--accent);
-  max-width: 80px;
+  max-width: 100%;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: 12px;
   letter-spacing: -0.005em;
@@ -277,7 +277,7 @@ body.mode-session #sess { display: block; }
 body.mode-me      #me   { display: flex; }
 
 /* For me-only, the body width is smaller */
-body.mode-me { width: 280px; }
+body.mode-me { width: 280px; padding: 4px 8px; }
 body.mode-session { width: 340px; }
 
 /* ============================================================

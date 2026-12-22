@@ -189,7 +189,7 @@
   }
 
   function connect() {
-    const ws = new WebSocket(`ws://${location.host}/ws`);
+    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
     ws.addEventListener("open",  () => { document.body.classList.remove("conn-error"); document.body.classList.add("conn-open"); });
     ws.addEventListener("close", () => { document.body.classList.remove("conn-open"); setTimeout(connect, 1500); });
     ws.addEventListener("error", () => { document.body.classList.add("conn-error"); });
