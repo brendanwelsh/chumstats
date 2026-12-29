@@ -299,22 +299,27 @@ comment‑preserving `.ini` write. 43 run on a bare checkout; the rest skip with
 
 ## Stats API reference
 
-Documented by Psyonix at <https://www.rocketleague.com/en/developer/stats-api>. Enabled via
-`<RL install>\TAGame\Config\DefaultStatsAPI.ini`:
+Documented by Psyonix at <https://www.rocketleague.com/developer/stats-api>. Enabled via
+`TAStatsAPI.ini` (v2.72+, wins over the older `<RL install>\TAGame\Config\DefaultStatsAPI.ini`):
 
 ```ini
 [TAGame.MatchStatsExporter_TA]
 Port=49123
+WebPort=49124
 PacketSendRate=30
 ```
 
 `PacketSendRate=0` disables the API; `1‑120` sets the `UpdateState` frequency. The `.ini` is read at
-launch — change it, restart RL. The socket emits concatenated UTF‑8 JSON envelopes
+launch — change it, restart RL. `Port` is the TCP socket chumstats reads;
+`WebPort` is the WebSocket added in v2.72 (0 turns either off, and they must differ). The socket emits concatenated UTF‑8 JSON envelopes
 (`{"Event":"…","Data":"<json-encoded string>"}` — the `Data` field is a JSON string, so parse twice).
 Events seen in real captures: `MatchCreated`, `MatchInitialized`, `MatchDestroyed`, `MatchEnded`,
 `MatchPaused`, `MatchUnpaused`, `CountdownBegin`, `RoundStarted`, `UpdateState`,
 `ClockUpdatedSeconds`, `BallHit`, `GoalScored`, `CrossbarHit`, `StatfeedEvent`,
-`GoalReplayStart`, `GoalReplayEnd`, `GoalReplayWillEnd`, `PodiumStart`, `ReplayCreated`.
+`GoalReplayStart`, `GoalReplayEnd`, `GoalReplayWillEnd`, `PodiumStart`, `ReplayCreated`,
+`PlayerJoined`, `PlayerLeft`. `BoostPickup` is only sent while spectating. Since v2.76 a no-contest
+match ends with `WinnerTeamNum` -1 (not recorded) and `GoalScored` also fires in replays (counted once).
+`Game.PlaylistId` is stored as `matches.playlist_id`.
 Note the game re‑streams `UpdateState` **during goal replays** (`bReplay=true`) carrying the
 replayed car's speed/boost — the aggregator excludes those ticks from derived stats.
 

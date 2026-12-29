@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class _Model(BaseModel):
@@ -99,6 +99,7 @@ class PlayerState(_Model):
 
 class GameState(_Model):
     teams: list[Team] = Field(default_factory=list, alias="Teams")
+    playlist_id: int | None = Field(default=None, alias="PlaylistId")
     time_seconds: float = Field(default=0.0, alias="TimeSeconds")
     is_overtime: bool = Field(default=False, alias="bOvertime")
     ball: Ball | None = Field(default=None, alias="Ball")
@@ -120,7 +121,8 @@ class MatchLifecycle(HasMatchGuid):
     """Used for MatchCreated, MatchInitialized, MatchDestroyed,
     CountdownBegin, RoundStarted, MatchPaused, MatchUnpaused,
     GoalReplayStart, GoalReplayEnd, GoalReplayWillEnd, PodiumStart,
-    ReplayCreated. They all carry only MatchGuid.
+    ReplayCreated. They all carry MatchGuid (ReplayCreated also FileName, Date).
+    PlayerJoined, PlayerLeft and BoostPickup have no model: they are kept raw.
 
     (Older builds of this file guessed ReplayPlaybackStart/End/WillEnd; real
     captures emit GoalReplayStart/GoalReplayEnd/GoalReplayWillEnd. Both sets
@@ -214,6 +216,13 @@ class Envelope(_Model):
     """Outer wrapper: `Data` is a JSON-encoded string."""
     event: str = Field(alias="Event")
     data: str = Field(alias="Data")
+
+    @field_validator("data", mode="before")
+    @classmethod
+    def _object_data(cls, v: Any) -> Any:
+        """The current docs show Data as a plain object; captures send a JSON
+        string. Accept both."""
+        return json.dumps(v) if isinstance(v, (dict, list)) else v
 
     def parse_payload(self) -> tuple[str, dict[str, Any], BaseModel | None]:
         """Returns (event_name, raw_dict, parsed_or_None).

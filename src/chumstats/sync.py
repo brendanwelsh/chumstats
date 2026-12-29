@@ -68,6 +68,7 @@ def build_payload(summary: MatchSummary, owner_primary_id: str) -> dict | None:
         "team1_color": summary.color_primary.get(1, ""),
         "winner_team_num": summary.winner_team_num,
         "is_online": bool(summary.is_online),
+        "playlist_id": summary.playlist_id,
         "crossbar_hits": summary.crossbar_hits,
         "duration_seconds": summary.duration_seconds,
         "regulation_seconds": summary.regulation_seconds,

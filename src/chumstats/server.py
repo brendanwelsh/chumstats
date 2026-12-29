@@ -112,6 +112,7 @@ class MatchSummaryUpload(BaseModel):
     team1_color: _Tag = ""
     winner_team_num: Annotated[int, Field(ge=0, le=1)]  # v2.76 no-contest (-1) is never a result
     is_online: bool = True
+    playlist_id: Annotated[int, Field(ge=-1, le=1_000_000)] | None = None
     crossbar_hits: _Count = 0
     parser_version: Annotated[int, Field(ge=0, le=1_000_000)] = 0
     duration_seconds: _Rate = 0.0
@@ -5277,8 +5278,7 @@ PortNumber=49123</pre>
 
       <section>
         <h2>Match types</h2>
-        <p>The Stats API does not emit a <code>playlist</code> field. We infer match type from
-          what's visible in the stream:</p>
+        <p>We infer match type from what's visible in the stream:</p>
         <ul>
           <li><b>Exhibition</b> - the match GUID is empty (offline practice)</li>
           <li><b>Private / Tournament</b> - GUID present + at least one team has a custom name

@@ -282,6 +282,9 @@ class Store:
                 "ALTER TABLE matches ADD COLUMN overtime_seconds REAL NOT NULL DEFAULT 0"
             )
 
+        if "playlist_id" not in {r[1] for r in c.execute("PRAGMA table_info(matches)")}:
+            # NULL = the feed did not send Game.PlaylistId (older game or client).
+            c.execute("ALTER TABLE matches ADD COLUMN playlist_id INTEGER")
         mps_cols = {r[1] for r in c.execute("PRAGMA table_info(match_player_stats)")}
         if "mvp_derived" not in mps_cols:
             # 1 = MVP filled in by us because the feed sent none (see
@@ -391,8 +394,8 @@ class Store:
                 (id, started_at, ended_at, arena, team0_score, team1_score,
                  team0_name, team1_name, team0_color, team1_color,
                  winner_team_num, is_online, crossbar_hits,
-                 regulation_seconds, overtime_seconds, parser_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 regulation_seconds, overtime_seconds, parser_version, playlist_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     s.match_id, s.started_at, s.ended_at, s.arena,
@@ -402,6 +405,7 @@ class Store:
                     s.winner_team_num,
                     1 if s.is_online else 0, s.crossbar_hits,
                     s.regulation_seconds, s.overtime_seconds, AGGREGATOR_VERSION,
+                    s.playlist_id,
                 ),
             )
             c.execute("DELETE FROM match_player_stats WHERE match_id = ?", (s.match_id,))
@@ -559,8 +563,8 @@ class Store:
                 (id, started_at, ended_at, arena, team0_score, team1_score,
                  team0_name, team1_name, team0_color, team1_color,
                  winner_team_num, is_online, crossbar_hits,
-                 regulation_seconds, overtime_seconds, parser_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 regulation_seconds, overtime_seconds, parser_version, playlist_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     match_id, payload["started_at"], payload["ended_at"], payload["arena"],
@@ -571,10 +575,14 @@ class Store:
                     1 if payload.get("is_online", True) else 0,
                     payload.get("crossbar_hits", 0),
                     payload.get("regulation_seconds", 0), payload.get("overtime_seconds", 0),
-                    payload.get("parser_version", 0),
+                    payload.get("parser_version", 0), payload.get("playlist_id"),
                 ),
             )
             result["created_match"] = cur.rowcount > 0
+            if payload.get("playlist_id") is not None:
+                # A teammate on an older client may have uploaded first.
+                c.execute("UPDATE matches SET playlist_id = ? WHERE id = ? AND playlist_id IS NULL",
+                          (payload["playlist_id"], match_id))
 
             # match_extras: first-writer-wins on the heatmap-relevant arrays.
             # Same dedup rule as opponent rows — if one client uploads first and

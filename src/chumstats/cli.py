@@ -414,6 +414,7 @@ def _reconstruct_summary(store, match_id: str):
         overtime_seconds=m["overtime_seconds"] or 0.0,
         is_overtime=bool(m["overtime_seconds"]),
         parser_version=m["parser_version"],
+        playlist_id=m["playlist_id"],
     )
 
 
