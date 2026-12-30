@@ -143,7 +143,7 @@ def _match_compare_block(s, me) -> str | None:
         ("Shots", tot(up, "shots"), tot(tp, "shots")),
         ("Saves", tot(up, "saves"), tot(tp, "saves")),
         ("Demos", tot(up, "demos"), tot(tp, "demos")),
-        ("Posts", s.crossbar_by_team.get(us, 0), s.crossbar_by_team.get(them, 0)),
+        ("Post hits", s.crossbar_by_team.get(us, 0), s.crossbar_by_team.get(them, 0)),
     ]
     lines = [
         _sgr(f"{'':<11}", A_WHITE) + _sgr(f"{'US':>5}", A_BOLD, us_fg)
@@ -170,14 +170,18 @@ def _match_compare_block(s, me) -> str | None:
         lines.append(_sgr("us   ", us_fg) + share(up))
         lines.append(_sgr("them ", them_fg) + share(tp))
 
-    # Who hit the posts (reliable: CrossbarHit carries the last-touch player).
+    # Who hit the goal posts or crossbar (reliable: CrossbarHit carries the
+    # last-touch player). Same shape as Touch %: a heading, then us and them.
     if s.crossbar_by_player:
-        named = ", ".join(
-            f"{nm[:12]}×{n}" if n > 1 else nm[:12]
-            for nm, n in sorted(s.crossbar_by_player.items(), key=lambda x: -x[1])
-        )
+        def hits(players):
+            got = [(p, s.crossbar_by_player.get(p.name, 0)) for p in players]
+            return "  ".join(
+                f"{'▸' if p.primary_id == me.primary_id and p.name == me.name else ''}{p.name[:8]} {n}"
+                for p, n in sorted(got, key=lambda x: -x[1]) if n) or "0"
         lines.append("")
-        lines.append(_sgr("Posts by ", A_WHITE) + named)
+        lines.append(_sgr("Hit the post", A_WHITE))
+        lines.append(_sgr("us   ", us_fg) + hits(up))
+        lines.append(_sgr("them ", them_fg) + hits(tp))
 
     return "```ansi\n" + "\n".join(lines) + "\n```"
 
