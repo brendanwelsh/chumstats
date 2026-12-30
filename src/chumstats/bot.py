@@ -55,11 +55,27 @@ def _arena_pretty(arena: str) -> str:
 
 
 # Scoreboard columns. Kept tight (~33 chars) so the block survives Discord's
-# narrow mobile code-block width without wrapping. Names are truncated; the
-# MVP badge sits past the last aligned column so it never shifts the grid.
-_SB_NAME_W = 13
-_SB_HEADER = (f"  {'PLAYER':<{_SB_NAME_W}}{'PTS':>6} {'G':>2} {'A':>2} "
-              f"{'SV':>2} {'SH':>2} {'D':>2}")
+# narrow mobile code-block width without wrapping. Names are never cut: the name
+# column is as wide as the longest name in the match, the same in every block.
+# The MVP badge sits past the last aligned column so it never shifts the grid.
+def _label(p) -> str:
+    return f"{p.name}{' (BOT)' if p.is_bot else ''}"
+
+
+def _name_w(s) -> int:
+    return max([len("PLAYER"), *(len(_label(p)) for p in s.players)])
+
+
+def _is_you(p, me) -> bool:
+    return bool(me and p.primary_id == me.primary_id
+                and p.name == me.name and p.team_num == me.team_num)
+
+
+def _name_cell(p, me, w: int) -> str:
+    """The player's full name in the team color, bold with a caret for you."""
+    fg = _TEAM_FG.get(p.team_num, A_WHITE)
+    codes = (A_BOLD, fg) if _is_you(p, me) else (fg,)
+    return _sgr(f"{'▸' if _is_you(p, me) else ' '}{_label(p):<{w}}", *codes)
 
 
 def _mvp_player_ids(s) -> set[int]:
@@ -95,20 +111,14 @@ def _team_section(s, team_num: int, is_winner: bool, me,
     if is_winner:
         head += "  " + _sgr("WIN", A_BOLD, A_GREEN)
     # Column header row (PLAYER / PTS / G / A ...) in white.
-    lines = [head, _sgr(_SB_HEADER, A_WHITE)]
+    w = _name_w(s)
+    lines = [head, _sgr(f" {'PLAYER':<{w}}{'PTS':>5} {'G':>2} {'A':>2} "
+                        f"{'SV':>2} {'SH':>2} {'D':>2}", A_WHITE)]
     for p in players:
-        is_you = bool(me and p.primary_id == me.primary_id
-                      and p.name == me.name and p.team_num == me.team_num)
-        nm = f"{p.name}{' (BOT)' if p.is_bot else ''}"[:_SB_NAME_W]
-        prefix = "▸ " if is_you else "  "
-        # Names in the team's color (blue team blue, orange team orange/yellow),
-        # numbers in white; the viewer's own row is bolded.
-        name_codes = (A_BOLD, fg) if is_you else (fg,)
-        num_codes  = (A_BOLD, A_WHITE) if is_you else (A_WHITE,)
-        nums = (f"{p.score:>6} {p.goals:>2} {p.assists:>2} "
+        num_codes = (A_BOLD, A_WHITE) if _is_you(p, me) else (A_WHITE,)
+        nums = (f"{p.score:>5} {p.goals:>2} {p.assists:>2} "
                 f"{p.saves:>2} {p.shots:>2} {p.demos:>2}")
-        seg = (_sgr(f"{prefix}{nm:<{_SB_NAME_W}}", *name_codes)
-               + _sgr(nums, *num_codes))
+        seg = _name_cell(p, me, w) + _sgr(nums, *num_codes)
         if id(p) in mvp_ids:
             # MVP marker in the winning team's own color (MVP is always on the
             # winner, so fg here is that color), bold so it still reads.
@@ -143,7 +153,7 @@ def _match_compare_block(s, me) -> str | None:
         ("Shots", tot(up, "shots"), tot(tp, "shots")),
         ("Saves", tot(up, "saves"), tot(tp, "saves")),
         ("Demos", tot(up, "demos"), tot(tp, "demos")),
-        ("Post hits", s.crossbar_by_team.get(us, 0), s.crossbar_by_team.get(them, 0)),
+        ("Posts hit", s.crossbar_by_team.get(us, 0), s.crossbar_by_team.get(them, 0)),
     ]
     lines = [
         _sgr(f"{'':<11}", A_WHITE) + _sgr(f"{'US':>5}", A_BOLD, us_fg)
@@ -155,34 +165,25 @@ def _match_compare_block(s, me) -> str | None:
             + _sgr(f"{str(t):>7}", them_fg)
         )
 
-    # Per-player touch share (all players; sums to ~100%), grouped by side.
-    if total_touch:
-        def share(players):
-            bits = []
-            for p in sorted(players, key=lambda p: -p.touches):
-                pct = round(p.touches / total_touch * 100)
-                mark = "▸" if (me and p.primary_id == me.primary_id
-                                    and p.name == me.name) else ""
-                bits.append(f"{mark}{p.name[:8]} {pct}")
-            return "  ".join(bits)
-        lines.append("")
-        lines.append(_sgr("Touch %", A_WHITE))
-        lines.append(_sgr("us   ", us_fg) + share(up))
-        lines.append(_sgr("them ", them_fg) + share(tp))
+    return "```ansi\n" + "\n".join(lines) + "\n```"
 
-    # Who hit the goal posts or crossbar (reliable: CrossbarHit carries the
-    # last-touch player). Same shape as Touch %: a heading, then us and them.
-    if s.crossbar_by_player:
-        def hits(players):
-            got = [(p, s.crossbar_by_player.get(p.name, 0)) for p in players]
-            return "  ".join(
-                f"{'▸' if p.primary_id == me.primary_id and p.name == me.name else ''}{p.name[:8]} {n}"
-                for p, n in sorted(got, key=lambda x: -x[1]) if n) or "0"
-        lines.append("")
-        lines.append(_sgr("Hit the post", A_WHITE))
-        lines.append(_sgr("us   ", us_fg) + hits(up))
-        lines.append(_sgr("them ", them_fg) + hits(tp))
 
+def _touch_block(s, me) -> str | None:
+    """Every player's share of the ball touches (sums to ~100%), and how often
+    they hit a goal post or the crossbar when anyone did. One row per player,
+    our team first, in the same columns as the scoreboard."""
+    total = sum(p.touches for p in s.players)
+    if not total:
+        return None
+    first = me.team_num if me else 0
+    posts = s.crossbar_by_player or {}
+    w = _name_w(s)
+    lines = [_sgr(f" {'PLAYER':<{w}}{'TOUCH':>7}" + (f"{'POSTS':>7}" if posts else ""), A_WHITE)]
+    for p in sorted(s.players, key=lambda p: (p.team_num != first, -p.touches)):
+        nums = f"{str(round(p.touches / total * 100)) + '%':>7}"
+        if posts:
+            nums += f"{posts.get(p.name, 0) or '-':>7}"
+        lines.append(_name_cell(p, me, w) + _sgr(nums, *((A_BOLD, A_WHITE) if _is_you(p, me) else (A_WHITE,))))
     return "```ansi\n" + "\n".join(lines) + "\n```"
 
 
@@ -191,21 +192,20 @@ def _adv_stats_block(s, me) -> str | None:
     only show them for our team — they're absent/unreliable for opponents)."""
     if not me:
         return None
-    fg = _TEAM_FG.get(me.team_num, A_WHITE)
+    w = _name_w(s)
     team = sorted((p for p in s.players
                    if p.team_num == me.team_num and p.ticks_total >= 200),
                   key=lambda p: p.score, reverse=True)
     if not team:
         return None
-    lines = [_sgr(f"{'PLAYER':<{_SB_NAME_W}}{'AIR':>5}{'WALL':>6}{'SUP':>5}"
+    lines = [_sgr(f" {'PLAYER':<{w}}{'AIR':>5}{'WALL':>6}{'SUP':>5}"
                   f"{'SPD':>5}{'BOOST':>7}", A_WHITE)]
     for p in team:
-        nm = f"{p.name}{' (BOT)' if p.is_bot else ''}"[:_SB_NAME_W]
         air_s = f"{p.pct_in_air * 100:>4.0f}%" if p.ticks_in_air else f"{'-':>5}"
         nums = (air_s
                 + f"{p.pct_on_wall * 100:>5.0f}%{p.pct_supersonic * 100:>4.0f}%"
                 f"{p.avg_speed:>5.0f}{p.boost_used:>7.0f}")
-        lines.append(_sgr(f"{nm:<{_SB_NAME_W}}", fg) + _sgr(nums, A_WHITE))
+        lines.append(_name_cell(p, me, w) + _sgr(nums, A_WHITE))
     return "```ansi\n" + "\n".join(lines) + "\n```"
 
 
@@ -297,7 +297,8 @@ def _goal_timeline_block(s, me) -> str | None:
     me_name = me.name if me else None
     me_team = me.team_num if me else None
 
-    header = _sgr(f"{'WHEN':>7} {'':2}{'SCORER':<13} SCORE", A_WHITE)
+    w = max([len("SCORER"), *(len(g.get("scorer") or "?") for g in goals)])
+    header = _sgr(f"{'WHEN':>7} {'':1}{'SCORER':<{w}} SCORE", A_WHITE)
     rows = [header]
     running = {0: 0, 1: 0}
     for g in goals:
@@ -312,14 +313,14 @@ def _goal_timeline_block(s, me) -> str | None:
             when = f"OT {_fmt_mmss(cs)}"        # OT clock counts up from 0
         else:
             when = _fmt_mmss(reg - float(cs))   # regulation: elapsed since kickoff
-        scorer = (g.get("scorer") or "?")[:13]
+        scorer = g.get("scorer") or "?"
         fg = _TEAM_FG.get(team, A_WHITE)
         is_you = bool(me_name and g.get("scorer") == me_name and team == me_team)
-        prefix = "▸ " if is_you else "  "
+        prefix = "▸" if is_you else " "
         name_codes = (A_BOLD, fg) if is_you else (fg,)
         rows.append(
             _sgr(f"{when:>7}", A_WHITE) + " "
-            + _sgr(f"{prefix}{scorer:<13}", *name_codes) + " "
+            + _sgr(f"{prefix}{scorer:<{w}}", *name_codes) + " "
             + _sgr(f"{running[0]}-{running[1]}", A_WHITE)
         )
 
@@ -419,6 +420,10 @@ def build_match_embed(
     compare = _match_compare_block(s, me)
     if compare:
         embed.add_field(name="Match · us vs them", value=compare, inline=False)
+
+    touches = _touch_block(s, me)
+    if touches:
+        embed.add_field(name="Ball touches", value=touches, inline=False)
 
     # ----- your team's movement & boost (spectator-only, our team) -----
     adv = _adv_stats_block(s, me)
