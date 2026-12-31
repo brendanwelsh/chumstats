@@ -38,6 +38,43 @@ def _game_open() -> bool:
         return False
 
 
+def _housekeeping(store: Store, tick_keep_days: int, prune: bool,
+                  game_open=_game_open, wait: float = 60) -> None:
+    """Recover matches whose live aggregation was dropped (only inserts missing
+    ones), then drop car ticks past the retention window. Stops as soon as
+    Rocket League opens and starts over once it has been closed for a while."""
+    last = [0.0, False]
+
+    def stop() -> bool:
+        if time.monotonic() - last[0] > 2:
+            last[:] = [time.monotonic(), game_open()]
+        return last[1]
+
+    while True:
+        if game_open():
+            while game_open():
+                time.sleep(wait)
+            time.sleep(wait)  # let the recorder finish the last match
+            continue
+        last[:] = [0.0, False]
+        try:
+            n = store.backfill_from_raw_events(since_ts=time.time() - 3 * 86400, stop=stop)
+            if n:
+                print(f"[housekeeping] recovered {n} missing match(es)")
+            if prune:
+                n = store.prune_raw_events(keep_days=7, tick_keep_days=tick_keep_days,
+                                           vacuum=False, stop=stop)["deleted"]
+                if n:
+                    print(f"[housekeeping] pruned {n:,} tick rows")
+            print("[housekeeping] done")
+            return
+        except InterruptedError:
+            print("[housekeeping] Rocket League opened: paused until it closes")
+        except Exception as e:
+            print(f"[housekeeping] skipped: {e}")
+            return
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     """Live pipeline: ingest -> SQLite + Discord bot + WS overlay broadcaster."""
     import threading
@@ -73,37 +110,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     except Exception:
         pass  # no RL install here (central host, non-Windows) — tray also watches
 
-    # Both housekeeping steps read the whole local DB (12 GB on 12/30/2026), which
-    # takes a while. With the game open that is minutes of play not recorded, so
-    # they wait for a start without it.
-    busy = _game_open()
-    if busy:
-        print("[startup] Rocket League is open: recording first, housekeeping next start")
-
-    # Recover any matches whose live aggregation got dropped (e.g., we were
-    # restarted mid-match). Only inserts NEW matches.
-    try:
-        recovered = 0 if busy else store.backfill_from_raw_events(since_ts=time.time() - 3 * 86400)
-        if recovered:
-            print(f"[startup] backfilled {recovered} missing match(es) from raw_events")
-    except Exception as e:
-        print(f"[startup] backfill skipped: {e}")
-
-    # Prune the high-rate tick events (UpdateState/ClockUpdatedSeconds) for any
-    # aggregated match once they're past the retention window. Lifecycle /
-    # scoring events + BallHit are kept forever so re-aggregation stays possible.
-    if not busy and not getattr(args, "no_prune", False):
-        try:
-            result = store.prune_raw_events(keep_days=7, tick_keep_days=settings.tick_keep_days,
-                                            vacuum=False)
-            n = result.get("deleted") or 0
-            if n:
-                before = result.get("bytes_before") or 0
-                after = result.get("bytes_after") or 0
-                reclaimed = (before - after) / 1024 / 1024 if before and after else 0
-                print(f"[startup] pruned {n:,} tick rows ({reclaimed:.0f} MB reclaimed)")
-        except Exception as e:
-            print(f"[startup] prune skipped: {e}")
+    # Reads the whole local DB (12 GB on 12/30/2026), so it runs beside the
+    # recorder and only while the game is closed.
+    threading.Thread(
+        target=_housekeeping, name="housekeeping", daemon=True,
+        args=(store, settings.tick_keep_days, not getattr(args, "no_prune", False)),
+    ).start()
 
     enable_bot = not args.no_bot and bool(settings.discord_token and settings.discord_channel_id)
     enable_server = not args.no_server
