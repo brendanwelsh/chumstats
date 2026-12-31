@@ -126,6 +126,28 @@ def test_unknown_match_is_404(client):
     assert client.get(f"/match/{GUID}").status_code == 200
 
 
+def test_short_match_link(client, store):
+    from chumstats.links import match_path
+    guid = "68056FBE11F204A89065E68E2ADC5625"
+    with store._conn() as con:
+        con.execute("INSERT INTO matches (id, started_at, ended_at, arena, team0_score,"
+                    " team1_score, winner_team_num, is_online) VALUES (?, 1, 2, '', 1, 0, 0, 1)",
+                    (guid,))
+    assert match_path(guid) == "/m/68056fbe"
+    r = client.get("/m/68056fbe")
+    assert r.status_code == 200 and "Match not found" not in r.text
+    old = client.get(f"/match/{guid}", follow_redirects=False)
+    assert old.status_code == 302 and old.headers["location"] == "/m/68056fbe"
+    # Two matches sharing a prefix: the older one keeps its full link.
+    with store._conn() as con:
+        con.execute("INSERT INTO matches (id, started_at, ended_at, arena, team0_score,"
+                    " team1_score, winner_team_num, is_online) VALUES (?, 5, 6, '', 1, 0, 0, 1)",
+                    ("68056FBE" + "0" * 24,))
+    assert client.get(f"/match/{guid}", follow_redirects=False).status_code == 200
+    assert client.get("/m/zzzzzzzz").status_code == 404
+    assert client.get("/m/%25%25%25%25%25%25").status_code == 404
+
+
 def test_hit_and_goal_speed_maxima_and_touch_rows(store):
     """Hardest hit = max PostHitSpeed over solo BallHits (shared hits are not
     credited); fastest goal = max GoalSpeed. Touch % lists every full name."""

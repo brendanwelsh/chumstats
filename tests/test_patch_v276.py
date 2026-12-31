@@ -119,3 +119,45 @@ def test_upload_twin_guid_merges_and_conflict_refused(tmp_path):
         assert c.execute("SELECT COUNT(*) FROM matches").fetchone()[0] == 1
     with pytest.raises(UploadConflict):
         st.upsert_uploaded_match(_upload("G1", "Steam|1|0", 1000.0, s0=1, s1=3, win=1), "Steam|1|0")
+
+
+def test_playlist_id_is_kept_from_feed_to_central(tmp_path):
+    from chumstats.server import MatchSummaryUpload
+    from chumstats.sync import build_payload
+    a = MatchAggregator()
+    up = _update()
+    up["Game"]["PlaylistId"] = 11
+    _feed(a, "UpdateState", up)
+    _feed(a, "MatchEnded", {"MatchGuid": GUID, "WinnerTeamNum": 0})
+    s = a.finalize()
+    assert s.playlist_id == 11
+    wire = MatchSummaryUpload.model_validate(build_payload(s, "Steam|1|0")).model_dump()
+    st = Store(tmp_path / "t.db")
+    old = {**wire, "playlist_id": None}  # an older client uploads first
+    st.upsert_uploaded_match(old, "Steam|1|0")
+    st.upsert_uploaded_match(wire, "Steam|1|0")
+    with st._conn() as c:
+        assert c.execute("SELECT playlist_id FROM matches").fetchone()[0] == 11
+    local = Store(tmp_path / "l.db")
+    local.save_match(s)
+    with local._conn() as c:
+        assert c.execute("SELECT playlist_id FROM matches").fetchone()[0] == 11
+
+
+def test_upload_without_playlist_still_accepted():
+    from chumstats.server import MatchSummaryUpload
+    m = MatchSummaryUpload.model_validate(_upload("G1", "Steam|1|0", 1000.0))
+    assert m.playlist_id is None
+
+
+def test_new_events_and_object_data_parse():
+    import json
+    from chumstats.models import parse_envelope_obj
+    pickup = {"MatchGuid": GUID, "BoostAmount": 100, "BoostType": "BoostType_Pill", "bReplay": False}
+    for name, raw in (("PlayerJoined", {"MatchGuid": GUID, "PlayerName": "A", "PrimaryId": "Steam|1|0"}),
+                      ("PlayerLeft", {"MatchGuid": GUID, "PlayerName": "A", "PrimaryId": "Steam|1|0"}),
+                      ("BoostPickup", pickup)):
+        for data in (json.dumps(raw), raw):  # string on the wire, object in the docs
+            ev, got, parsed = parse_envelope_obj({"Event": name, "Data": data}).parse_payload()
+            assert (ev, got, parsed) == (name, raw, None)
+            MatchAggregator().handle(ev, parsed, raw=got, received_at=1.0)

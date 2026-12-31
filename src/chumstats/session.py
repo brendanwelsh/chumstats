@@ -157,6 +157,8 @@ class MatchSummary:
     # is reconstructed from a DB row so re-uploads keep the version that
     # actually produced the stats instead of re-stamping the current one.
     parser_version: int | None = None
+    # Game.PlaylistId from the feed; None when the game did not send it.
+    playlist_id: int | None = None
 
     def team_name(self, team_num: int) -> str:
         return self.team0_name if team_num == 0 else self.team1_name
@@ -168,11 +170,11 @@ class MatchSummary:
     def match_type(self) -> str:
         """Best-effort match type.
 
-        The Stats API doesn't emit the playlist/mode, and a team name that isn't
+        PlaylistId is stored but not mapped to names here. A team name that isn't
         "Blue"/"Orange" is almost always a party's CLUB tag carried into
         matchmaking (e.g. "USA", "Justice Jugglers"), NOT a private match. So we
-        don't try to tell ranked / casual / private apart — that's not derivable
-        — we only distinguish what IS observable:
+        don't try to tell ranked / casual / private apart from the name; we only
+        distinguish what IS observable:
           - No MatchGuid   -> Exhibition (offline)
           - Bots present   -> vs Bots (matchmaking never has them)
           - Otherwise      -> Online
@@ -647,6 +649,7 @@ class MatchAggregator:
             is_overtime=self._has_overtime,
             goal_events=list(self._goals),
             statfeed={pid: dict(d) for pid, d in self._statfeed.items()},
+            playlist_id=update.game.playlist_id,
         )
 
 
