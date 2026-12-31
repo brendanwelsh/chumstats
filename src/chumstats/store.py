@@ -81,6 +81,12 @@ CREATE TABLE IF NOT EXISTS match_player_stats (
 
 CREATE INDEX IF NOT EXISTS idx_mps_primary ON match_player_stats(primary_id);
 
+CREATE TABLE IF NOT EXISTS match_habits (      -- private page: one row per match
+    match_id    TEXT PRIMARY KEY,
+    primary_id  TEXT NOT NULL,
+    data        TEXT NOT NULL                    -- habits.match_habits() JSON
+);
+
 CREATE TABLE IF NOT EXISTS raw_events (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     received_at REAL NOT NULL,
@@ -455,6 +461,21 @@ class Store:
             return c.execute(
                 "SELECT 1 FROM matches WHERE id = ? LIMIT 1", (match_id,)
             ).fetchone() is not None
+
+    def save_habits(self, match_id: str, primary_id: str, data: str) -> None:
+        with self._conn() as c:
+            c.execute("INSERT OR REPLACE INTO match_habits VALUES (?,?,?)",
+                      (match_id, primary_id, data))
+
+    def list_habits(self, primary_id: str) -> list[dict]:
+        """Newest first, with the result and his score."""
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(
+                "SELECT h.match_id, h.data, m.started_at, m.arena, m.team0_score, m.team1_score,"
+                " s.team_num, s.score, m.winner_team_num = s.team_num AS won"
+                " FROM match_habits h JOIN matches m ON m.id = h.match_id"
+                " JOIN match_player_stats s ON s.match_id = h.match_id AND s.primary_id = h.primary_id"
+                " WHERE h.primary_id = ? ORDER BY m.started_at DESC", (primary_id,))]
 
     def resolve_match_id(self, prefix: str) -> str | None:
         """Full match id for a short link. Exact id wins; otherwise the newest
