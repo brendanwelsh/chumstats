@@ -19,7 +19,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Iterable
 
-from .session import MatchSummary, PlayerLine
+from .session import EMPTY_TANK_VERSION, MatchSummary, PlayerLine
 
 # Movement / boost / positioning are SPECTATOR-only per-player fields: the Stats
 # API streams them every tick for the viewer + teammates (~12k ticks/match) but
@@ -730,7 +730,8 @@ def _lifetime_row(con, primary_id: str | None, name: str | None,
             SUM(CASE WHEN cov THEN ticks_on_ground ELSE 0 END)  AS ticks_ground,
             SUM(CASE WHEN cov THEN ticks_supersonic ELSE 0 END) AS ticks_super,
             SUM(CASE WHEN cov THEN ticks_boosting ELSE 0 END)   AS ticks_boosting,
-            SUM(CASE WHEN cov THEN ticks_zero_boost ELSE 0 END) AS ticks_zero,
+            SUM(CASE WHEN cov AND m.parser_version >= {EMPTY_TANK_VERSION} THEN ticks_zero_boost ELSE 0 END) AS ticks_zero,
+            SUM(CASE WHEN cov AND m.parser_version >= {EMPTY_TANK_VERSION} THEN ticks_total ELSE 0 END) AS ticks_zero_of,
             SUM(CASE WHEN cov THEN ticks_full_boost ELSE 0 END) AS ticks_full,
             SUM(CASE WHEN cov THEN speed_sum ELSE 0 END)        AS speed_sum,
             MAX(CASE WHEN cov THEN speed_max ELSE 0 END)        AS speed_max,
@@ -869,8 +870,8 @@ def build_comparison(store, a_primary_id: str | None = None, a_name: str | None 
             (a.get("boost_used") or 0) / am if (a_ticks and _cov_a) else None,
             (b.get("boost_used") or 0) / bm if (b_ticks and _cov_b) else None, kind="f1")
         add_adv("At 0 boost %",
-            (a.get("ticks_zero") or 0) / a_ticks if a_ticks else None,
-            (b.get("ticks_zero") or 0) / b_ticks if b_ticks else None, kind="pct")
+            (a.get("ticks_zero") or 0) / a["ticks_zero_of"] if a.get("ticks_zero_of") else None,
+            (b.get("ticks_zero") or 0) / b["ticks_zero_of"] if b.get("ticks_zero_of") else None, kind="pct")
         add_adv("At 100 boost %",
             (a.get("ticks_full") or 0) / a_ticks if a_ticks else None,
             (b.get("ticks_full") or 0) / b_ticks if b_ticks else None, kind="pct")

@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 
 from . import tray_config
 from .controller_log import unpack_chunk
-from .habits import VERSION, match_habits
+from .habits import VERSION, boost_fix, match_habits
 
 
 def _idle() -> None:
@@ -35,7 +35,7 @@ def _ro(path: Path) -> sqlite3.Connection:
 
 
 def read_match(db, pad, mid: str, t0: float, t1: float, me: str) -> dict | None:
-    events, ticks, team = [], {}, None
+    events, ticks, team, playlist = [], {}, None, None
     for ev, t, p in db.execute(
             "SELECT event, received_at, payload FROM raw_events WHERE match_id = ? ORDER BY id", (mid,)):
         if ev != "UpdateState":
@@ -44,6 +44,7 @@ def read_match(db, pad, mid: str, t0: float, t1: float, me: str) -> dict | None:
         d = json.loads(p)
         if (d.get("Game") or {}).get("bReplay"):
             continue
+        playlist = (d.get("Game") or {}).get("PlaylistId", playlist)
         players = d.get("Players") or []
         if team is None:
             team = next((x.get("TeamNum") for x in players if x.get("PrimaryId") == me), None)
@@ -55,7 +56,11 @@ def read_match(db, pad, mid: str, t0: float, t1: float, me: str) -> dict | None:
         inputs = [r for c0, d in pad.execute(
             "SELECT t0, data FROM chunks WHERE t1 >= ? AND t0 <= ? ORDER BY t0", (t0 - 30, t1 + 30))
             for r in unpack_chunk(c0, d)]
-    return match_habits(events, ticks, inputs, me)
+    h = match_habits(events, ticks, inputs, me)
+    if h:
+        fixes = {pid: f for pid, t in ticks.items() if (f := boost_fix(t))}
+        h["fix"] = {"players": fixes, "playlist_id": playlist}
+    return h
 
 
 def main() -> int:

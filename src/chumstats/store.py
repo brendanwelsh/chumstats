@@ -471,6 +471,23 @@ class Store:
             c.execute("INSERT OR REPLACE INTO match_habits VALUES (?,?,?)",
                       (match_id, primary_id, data))
 
+    def fix_boost(self, match_id: str, fix: dict) -> None:
+        """Correct a stored match from its original ticks: near-empty time and
+        boost used per teammate, and the playlist. Scores are never touched.
+        fix = {"players": {primary_id: [near-empty share 0-1, boost used]}, "playlist_id": n}"""
+        with self._conn(scoped=False) as c:
+            for pid, (low, used) in fix["players"].items():
+                low, used = float(low), float(used)
+                if not (0 <= low <= 1 and 0 <= used < 100_000):
+                    raise ValueError("out of range")
+                pid = PLAYER_ALIASES[pid][1] if pid in PLAYER_ALIASES else pid
+                c.execute("UPDATE match_player_stats SET ticks_zero_boost = round(? * ticks_total),"
+                          " boost_used = ? WHERE match_id = ? AND primary_id = ? AND ticks_total > 0",
+                          (low, used, match_id, pid))
+            c.execute("UPDATE matches SET parser_version = max(parser_version, ?),"
+                      " playlist_id = coalesce(playlist_id, ?) WHERE id = ?",
+                      (AGGREGATOR_VERSION, fix.get("playlist_id"), match_id))
+
     def list_habits(self, primary_id: str) -> list[dict]:
         """Newest first, with the result and his score."""
         with self._conn() as c:
