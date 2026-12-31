@@ -46,18 +46,21 @@ WHY = {
 CSS = """<style>
 .ctl{max-width:860px;margin:0 auto}.ctl h2{margin:34px 0 10px}
 .ctl .live{color:var(--text-dim);margin:4px 0 0}
-.ctl ul.work{list-style:none;margin:0;padding:0}.ctl ul.work li{padding:12px 0;border-top:1px solid var(--border);line-height:1.5}
+.ctl ul.work{list-style:none;max-width:none;margin:0;padding:0}.ctl ul.work li{max-width:none;padding:12px 0;border-top:1px solid var(--border);line-height:1.5}
 .ctl ul.work b{display:block}
 .ctl table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 .ctl th,.ctl td{padding:11px 0 11px 12px;border-top:1px solid var(--border);text-align:right;vertical-align:top;font-weight:400}
 .ctl thead th{border-top:0;color:var(--text-dim);font-size:13px;white-space:nowrap}
 .ctl tr>:first-child{text-align:left;padding-left:0}
 .ctl small{display:block;color:var(--text-dim);font-size:13px}
+.ctl th,.ctl td{border-bottom:0;background:none;text-transform:none;letter-spacing:0}
+.ctl tbody th{font-size:15px;color:var(--text)}.ctl td{font-size:15px}
 .ctl .hit td,.ctl .hit th{font-weight:600}.ctl .hit small{font-weight:400}
-.ctl .seg{display:inline-flex;border:1px solid var(--border-strong);border-radius:6px;overflow:hidden;margin:2px 0 8px}
-.ctl .seg a{padding:0 16px;line-height:44px;color:var(--text-dim);text-decoration:none}
+.ctl .seg{display:inline-flex;border:1px solid var(--border-strong);border-radius:6px;overflow:hidden;margin:14px 0 0}
+.ctl .seg a{display:block;height:44px;padding:0 16px;font-size:14px;line-height:44px;color:var(--text-dim);text-decoration:none}
 .ctl .seg a.on{background:var(--accent-soft);color:var(--text)}
-.ctl td a{color:var(--accent)}
+.ctl tbody a,.ctl tbody a:visited{color:var(--accent);text-decoration:none}
+.ctl table+.live{margin-top:12px}
 </style>"""
 
 
@@ -187,17 +190,18 @@ def body(rows: list[dict], by: str = "score") -> str:
                    + "".join(f"<li><b>{html.escape(a)}</b>{html.escape(b)}</li>" for a, b in tips) + "</ul>")
 
     out.append("<h2>What you press</h2>")
+    used = [b for b in BUTTONS if any(r["pad"]["rates"].get(b[0]) for r in pads)]
     if not pads:
         out.append('<p class="live">Fills in after your next game.</p>')
     elif len(pads) < NEED:
         out.append(_table(["", "A minute"], [
             _row([t, _num(_mean(pads, lambda r, k=k: r["pad"]["rates"].get(k)), "", 1)], b)
-            for k, t, b in BUTTONS]))
+            for k, t, b in used]))
         out.append(f'<p class="live">Better and worse games split at {NEED}. You have {len(pads)}.</p>')
     else:
         g, b = split(pads, by)
         lines = []
-        for k, t, bind in BUTTONS:
+        for k, t, bind in used:
             x, y, ok = compare(g, b, lambda r, k=k: r["pad"]["rates"].get(k))
             lines.append(_row([t, _num(x, "", 1), _num(y, "", 1)], bind, ok))
         for k, t, unit, d in PAD:
