@@ -748,13 +748,14 @@ class Store:
 
     # --- maintenance --------------------------------------------------------
 
-    def backfill_from_raw_events(self, since_ts: float | None = None) -> int:
+    def backfill_from_raw_events(self, since_ts: float | None = None, stop=None) -> int:
         """Replay raw_events through MatchAggregator and save any matches that
         aren't already in `matches`. Returns the number of new matches saved.
 
         If the live ingest is restarted mid-match (or misses MatchCreated for a
         match that's already in progress), the events still land in raw_events
         but no `matches` row is produced. This method recovers them.
+        `stop()` turning true raises InterruptedError before anything is saved.
         """
         from .models import EVENT_MODEL
         from .session import run_aggregation
@@ -779,6 +780,8 @@ class Store:
 
             def _iter():
                 for event_name, payload_str, received_at in cur:
+                    if stop and stop():
+                        raise InterruptedError
                     if not event_name:
                         continue
                     try:
@@ -875,7 +878,7 @@ class Store:
         }
 
     def prune_raw_events(self, keep_days: int = 7, tick_keep_days: int = 14,
-                         vacuum: bool = True) -> dict:
+                         vacuum: bool = True, stop=None) -> dict:
         """Drop the bulk high-rate tick events (UpdateState, ClockUpdatedSeconds)
         for matches already aggregated into `matches`, but only once they're
         older than `tick_keep_days`. Keeping ticks for that window leaves room to
@@ -886,6 +889,9 @@ class Store:
 
         For events with NULL match_id (orphans from missed-MatchCreated), prune
         by `keep_days` since they're not recoverable.
+
+        Deletes in short transactions so a recorder writing to the same DB is
+        never locked out; `stop()` turning true raises InterruptedError.
 
         Returns {'deleted': N, 'bytes_before': X, 'bytes_after': Y}.
         """
@@ -903,32 +909,32 @@ class Store:
         cutoff = _time.time() - keep_days * 86400
         tick_cutoff = _time.time() - tick_keep_days * 86400
 
-        with self._conn(scoped=False) as c:
-            # 1) Aggregated matches: drop ticks once past the retention window.
-            cur = c.execute(
-                f"""
-                DELETE FROM raw_events
-                WHERE event IN ({placeholders})
-                  AND match_id IN (SELECT id FROM matches)
-                  AND received_at < ?
-                """,
-                (*bulk_events, tick_cutoff),
-            )
-            deleted_aggregated = cur.rowcount or 0
+        def _delete(where: str, params: tuple) -> int:
+            total = 0
+            while True:
+                if stop and stop():
+                    raise InterruptedError
+                with self._conn(scoped=False) as c:
+                    n = c.execute(
+                        f"DELETE FROM raw_events WHERE id IN (SELECT id FROM raw_events"
+                        f" WHERE {where} AND +event IN ({placeholders})"
+                        f" AND received_at < ? LIMIT 5000)", params).rowcount or 0
+                total += n
+                if n < 5000:
+                    return total
 
-            # 2) NULL-match-id orphans older than the cutoff (likely never
-            #    going to become matches). Recent NULL events stay because the
-            #    backfill on next startup may still associate them.
-            cur = c.execute(
-                f"""
-                DELETE FROM raw_events
-                WHERE event IN ({placeholders})
-                  AND match_id IS NULL
-                  AND received_at < ?
-                """,
-                (*bulk_events, cutoff),
-            )
-            deleted_orphan = cur.rowcount or 0
+        # 1) Aggregated matches: drop ticks once past the retention window.
+        with self._conn(scoped=False) as c:
+            ids = [r[0] for r in c.execute(
+                "SELECT id FROM matches WHERE started_at IS NULL OR started_at < ?",
+                (tick_cutoff,))]
+        deleted_aggregated = sum(
+            _delete("match_id = ?", (i, *bulk_events, tick_cutoff)) for i in ids)
+
+        # 2) NULL-match-id orphans older than the cutoff (likely never going to
+        #    become matches). Recent NULL events stay because the backfill may
+        #    still associate them.
+        deleted_orphan = _delete("match_id IS NULL", (*bulk_events, cutoff))
 
         deleted = deleted_aggregated + deleted_orphan
         if deleted and vacuum:
