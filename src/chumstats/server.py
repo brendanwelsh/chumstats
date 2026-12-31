@@ -1739,7 +1739,8 @@ _PLAYBACK_CACHE: dict[tuple, dict] = {}
 def _cached_playback(store, match_id: str) -> dict | None:
     """_build_playback_data for one match, cached on (db, match, last raw id) so
     lifetime maps don't re-parse unchanged matches on every page view."""
-    with store._conn() as con:
+    # Callers list the matches from the scoped tables; one row by id needs no scope.
+    with store._conn(scoped=False) as con:
         m = con.execute("SELECT started_at, team0_name, team1_name FROM matches WHERE id = ?",
                         (match_id,)).fetchone()
         if not m:
@@ -3585,7 +3586,7 @@ def _build_playback_data(store, match_id: str, started_at: float,
         py = pad_y + ((rx + rl_wid / 2) / rl_wid) * pitch_h
         return round(px, 1), round(py, 1)
 
-    with store._conn() as con:
+    with store._conn(scoped=False) as con:
         rows = con.execute(
             "SELECT id, received_at, event, payload FROM raw_events "
             "WHERE match_id = ? AND event IN "
