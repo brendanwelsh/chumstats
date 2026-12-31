@@ -143,14 +143,18 @@ class UploadConflict(ValueError):
 
 
 class Store:
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, repair: bool = True):
+        """repair=False skips the repairs that read every raw event. The gaming PC
+        keeps 30 ticks a second (12 GB), so there they take minutes; the site's
+        own DB has no ticks and runs them at each start."""
         self.db_path = str(db_path)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         with self._conn(scoped=False) as c:
             c.executescript(SCHEMA)
             self._migrate(c)
             self._apply_player_aliases(c)
-            self.apply_raw_name_aliases(c)
+            if repair:
+                self.apply_raw_name_aliases(c)
             self.backfill_air_ticks(c)
             self.derive_missing_mvps(c)
 
@@ -743,9 +747,17 @@ class Store:
             sql = "SELECT event, payload, received_at FROM raw_events"
             params: tuple = ()
             if since_ts is not None:
-                sql += " WHERE received_at >= ?"
-                params = (since_ts,)
-            sql += " ORDER BY received_at ASC, id ASC"
+                # Rows are written in time order, so start at the first match
+                # after since_ts by id instead of reading and sorting everything.
+                first = c.execute(
+                    "SELECT min(id) FROM raw_events WHERE event = 'MatchCreated'"
+                    " AND received_at >= ?", (since_ts,)).fetchone()[0]
+                if first is None:
+                    return 0
+                sql += " WHERE id >= ? ORDER BY id"
+                params = (first,)
+            else:
+                sql += " ORDER BY received_at ASC, id ASC"
             cur = c.execute(sql, params)
 
             def _iter():
