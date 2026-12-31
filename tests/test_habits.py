@@ -79,6 +79,11 @@ def test_private(client):
     assert c.post("/api/v1/habits", json=send, headers={"X-Chumstats-Key": keys[MATE]}).status_code == 404
     mine = {"X-Chumstats-Key": keys[ME]}
     assert c.post("/api/v1/habits", json={"match_id": 1}, headers=mine).status_code == 400
+    # Before the match itself has arrived: refused, so the PC sends it again.
+    assert c.post("/api/v1/habits", json=send, headers=mine).status_code == 409
+    from chumstats.session import MatchSummary, PlayerLine
+    store.save_match(MatchSummary("A" * 32, 1.0, 2.0, "x", 1, 0, "a", "b", 0,
+                                  players=[PlayerLine(name="me", primary_id=ME, team_num=0)]))
     assert c.post("/api/v1/habits", json=send, headers=mine).status_code == 200
     from chumstats.server import _ADMIN_COOKIE, _admin_token
     c.cookies.set(_ADMIN_COOKIE, _admin_token("pw"))

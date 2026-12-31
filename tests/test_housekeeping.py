@@ -13,10 +13,10 @@ def _db(tmp_path):
     old, new = time.time() - 30 * 86400, time.time() - 60
     with sqlite3.connect(path) as c:
         need = [r[1] for r in c.execute("PRAGMA table_info(matches)")
-                if r[3] and r[4] is None and r[1] not in ("id", "started_at")]
+                if r[3] and r[4] is None and r[1] not in ("id", "started_at", "ended_at")]
         for mid, at in (("A", old), ("B", new)):
-            c.execute(f"INSERT INTO matches (id, started_at, {', '.join(need)})"
-                      f" VALUES (?, ?, {', '.join('0' for _ in need)})", (mid, at))
+            c.execute(f"INSERT INTO matches (id, started_at, ended_at, {', '.join(need)})"
+                      f" VALUES (?, ?, ?, {', '.join('0' for _ in need)})", (mid, at, at + 300))
         rows = [("UpdateState", "{}", old, "A")] * 6001 + [("BallHit", "{}", old, "A")]
         rows += [("UpdateState", "{}", new, "B")] * 3
         rows += [("UpdateState", "{}", old, None), ("UpdateState", "{}", new, None)]

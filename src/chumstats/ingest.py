@@ -44,6 +44,7 @@ This module is the lone owner of socket lifecycle: it reconnects on close
 
 from __future__ import annotations
 
+import codecs
 import json
 import queue
 import socket
@@ -53,7 +54,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .models import EVENT_MODEL
-from .session import MatchAggregator, MatchSummary, SessionTracker
+from .session import ADOPT_EVENTS, MatchAggregator, MatchSummary, SessionTracker
 from .store import Store
 
 # Idle-based finalization: how often the worker wakes to run closure checks,
@@ -348,10 +349,7 @@ def run_live(
         # If we missed MatchCreated (server restarted mid-match), spawn an
         # aggregator on demand the first time we see an event with a MatchGuid.
         # This used to silently drop the whole match.
-        if agg is None and event_name in ("MatchInitialized", "UpdateState",
-                                          "RoundStarted", "CountdownBegin",
-                                          "GoalScored", "BallHit",
-                                          "ClockUpdatedSeconds"):
+        if agg is None and event_name in ADOPT_EVENTS:
             payload_guid = raw.get("MatchGuid") if isinstance(raw, dict) else None
             in_replay = isinstance(raw, dict) and bool((raw.get("Game") or {}).get("bReplay"))
             if payload_guid and not in_replay:
@@ -439,9 +437,12 @@ def run_live(
             else:
                 print("[ingest] connected to Rocket League Stats API")
             refused_streak = 0
+            history_replay["on"] = False  # a new connection is never inside an old replay
             _set_status(True)
 
             buf = ""
+            # Holds a character cut in two by a packet edge until the rest arrives.
+            decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
             last_event = time.time()
             while True:
                 try:
@@ -466,10 +467,7 @@ def run_live(
                     raise payload  # surface to the except below -> reconnect
 
                 # kind is _DATA: append bytes and drain every complete envelope.
-                try:
-                    buf += payload.decode("utf-8")
-                except UnicodeDecodeError:
-                    buf += payload.decode("utf-8", errors="replace")
+                buf += decode(payload)
                 envs, buf = _drain_buffer(buf)
                 for event_name, raw, parsed in envs:
                     last_event = time.time()

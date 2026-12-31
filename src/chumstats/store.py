@@ -87,6 +87,11 @@ CREATE TABLE IF NOT EXISTS match_habits (      -- private page: one row per matc
     data        TEXT NOT NULL                    -- habits.match_habits() JSON
 );
 
+CREATE TABLE IF NOT EXISTS uploads (           -- recorder: matches the site has answered for
+    match_id TEXT PRIMARY KEY,
+    at       REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS raw_events (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     received_at REAL NOT NULL,
@@ -331,6 +336,15 @@ class Store:
                 c.execute("CREATE INDEX IF NOT EXISTS idx_mps_primary "
                           "ON match_player_stats(primary_id)")
 
+    _only: tuple | None = None
+
+    def narrowed(self, match_ids) -> "Store":
+        """A read-only copy whose scoped reads see only these matches."""
+        import copy
+        st = copy.copy(self)
+        st._only = tuple(match_ids)
+        return st
+
     @contextmanager
     def _conn(self, scoped: bool = True):
         """Open a connection. `scoped` (the default, used by every read path)
@@ -348,8 +362,8 @@ class Store:
             con.execute("PRAGMA foreign_keys=ON")
             if scoped:
                 since = self._stats_since(con)
-                if since is not None:
-                    self._apply_stats_scope(con, since)
+                if since is not None or self._only is not None:
+                    self._apply_stats_scope(con, since, self._only)
             yield con
             con.commit()
         finally:
@@ -367,16 +381,18 @@ class Store:
             return None
 
     @staticmethod
-    def _apply_stats_scope(con, since: float) -> None:
-        cut = repr(float(since))  # numeric literal; views can't take bound params
-        con.execute(f"CREATE TEMP VIEW matches AS "
-                    f"SELECT * FROM main.matches WHERE started_at >= {cut}")
-        con.execute(f"CREATE TEMP VIEW match_player_stats AS "
-                    f"SELECT * FROM main.match_player_stats WHERE match_id IN "
-                    f"(SELECT id FROM main.matches WHERE started_at >= {cut})")
-        con.execute(f"CREATE TEMP VIEW match_extras AS "
-                    f"SELECT * FROM main.match_extras WHERE match_id IN "
-                    f"(SELECT id FROM main.matches WHERE started_at >= {cut})")
+    def _apply_stats_scope(con, since: float | None, only: tuple | None = None) -> None:
+        if only is not None:  # already picked from the scoped matches
+            con.execute("CREATE TEMP TABLE _only (id TEXT PRIMARY KEY) WITHOUT ROWID")
+            con.executemany("INSERT OR IGNORE INTO _only VALUES (?)", [(i,) for i in only])
+            ids = "SELECT id FROM temp._only"
+        else:
+            # numeric literal; views can't take bound params
+            ids = f"SELECT id FROM main.matches WHERE started_at >= {float(since)!r}"
+        for table, col in (("matches", "id"), ("match_player_stats", "match_id"),
+                           ("match_extras", "match_id")):
+            con.execute(f"CREATE TEMP VIEW {table} AS "
+                        f"SELECT * FROM main.{table} WHERE {col} IN ({ids})")
 
     # --- settings -----------------------------------------------------------
 
@@ -465,6 +481,19 @@ class Store:
             return c.execute(
                 "SELECT 1 FROM matches WHERE id = ? LIMIT 1", (match_id,)
             ).fetchone() is not None
+
+    def mark_uploaded(self, match_id: str) -> None:
+        with self._conn(scoped=False) as c:
+            c.execute("INSERT OR REPLACE INTO uploads VALUES (?, strftime('%s','now'))", (match_id,))
+
+    def not_uploaded(self, primary_id: str, since_ts: float) -> list[str]:
+        """His finished matches since then that the site never answered for, oldest first."""
+        with self._conn(scoped=False) as c:
+            return [r[0] for r in c.execute(
+                "SELECT m.id FROM matches m JOIN match_player_stats s ON s.match_id = m.id"
+                " WHERE s.primary_id = ? AND m.started_at >= ? AND m.winner_team_num IN (0, 1)"
+                " AND m.id NOT IN (SELECT match_id FROM uploads) ORDER BY m.started_at",
+                (primary_id, since_ts))]
 
     def save_habits(self, match_id: str, primary_id: str, data: str) -> None:
         with self._conn() as c:
@@ -587,23 +616,36 @@ class Store:
         with self._conn(scoped=False) as c:
             # The same game has reached us under a second MatchGuid before
             # (4 pairs in central.db). Same arena + final score + a start within
-            # 5 min + the uploader already on its roster = the match we have.
+            # 5 min + the same people = the match we have. Two real games never
+            # overlap in time, so a quick rematch is not a twin.
             twin = c.execute(
                 "SELECT m.id FROM matches m JOIN match_player_stats p ON p.match_id = m.id "
                 "WHERE m.id != ? AND m.arena = ? AND m.team0_score = ? AND m.team1_score = ? "
-                "AND ABS(m.started_at - ?) < 300 AND p.primary_id = ? LIMIT 1",
+                "AND ABS(m.started_at - ?) < 300 AND p.primary_id = ? "
+                "AND m.started_at < ? AND m.ended_at > ? "
+                "AND NOT EXISTS (SELECT 1 FROM matches WHERE id = ?) LIMIT 1",
                 (match_id, payload["arena"], payload["team0_score"], payload["team1_score"],
-                 payload["started_at"], canonical_owner),
+                 payload["started_at"], canonical_owner,
+                 payload["ended_at"], payload["started_at"], match_id),
             ).fetchone()
             if twin:
                 match_id = twin[0]
                 result["merged_into"] = match_id
             stored = c.execute(
-                "SELECT team0_score, team1_score, winner_team_num FROM matches WHERE id = ?",
+                "SELECT team0_score, team1_score, winner_team_num, parser_version"
+                " FROM matches WHERE id = ?",
                 (match_id,),
             ).fetchone()
-            if stored and tuple(stored) != (payload["team0_score"], payload["team1_score"],
-                                            payload["winner_team_num"]):
+            result_differs = stored and tuple(stored)[:3] != (
+                payload["team0_score"], payload["team1_score"], payload["winner_team_num"])
+            if result_differs and self._finishes_partial(c, match_id, payload, canonical_owner):
+                for t, col in (("match_player_stats", "match_id"), ("match_extras", "match_id"),
+                               ("match_habits", "match_id"), ("raw_events", "match_id"),
+                               ("matches", "id")):
+                    c.execute(f"DELETE FROM {t} WHERE {col} = ?", (match_id,))
+                stored = None
+                result["replaced_partial"] = True
+            elif result_differs:
                 # First writer wins the match row, so a disagreeing result would
                 # leave rows that contradict the stored score (and get the whole
                 # match dropped as "impossible"). Refuse instead of corrupting.
@@ -664,10 +706,17 @@ class Store:
             # my_row: delete any existing row for this owner in this match (matched
             # by canonical primary_id since that's the stored identity) and
             # re-insert fresh. UPSERT semantics for the uploader's own data.
-            c.execute(
-                "DELETE FROM match_player_stats WHERE match_id = ? AND primary_id = ?",
-                (match_id, canonical_owner),
-            )
+            # Numbers from an older recorder never replace newer ones (a re-sync
+            # would undo fix_boost).
+            newer = stored and (stored[3] or 0) > payload.get("parser_version", 0) and c.execute(
+                "SELECT 1 FROM match_player_stats WHERE match_id = ? AND primary_id = ?"
+                " AND ticks_total >= ?",
+                (match_id, canonical_owner, 0.9 * (my_row.get("ticks_total") or 0))).fetchone()
+            if not newer:
+                c.execute(
+                    "DELETE FROM match_player_stats WHERE match_id = ? AND primary_id = ?",
+                    (match_id, canonical_owner),
+                )
             self._insert_player_row(c, match_id, my_row, is_mvp_override=my_row.get("is_mvp", False))
             result["my_row_updated"] = True
 
@@ -710,6 +759,28 @@ class Store:
             self.derive_missing_mvps(c, match_id)
 
         return result
+
+    @staticmethod
+    def _finishes_partial(c, match_id: str, payload: dict, owner: str) -> bool:
+        """True when the stored result was inferred because the uploader left, and
+        this upload has the game's own MatchEnded: they rejoined and finished it."""
+        def ended(events) -> bool:
+            for p in events:
+                try:
+                    if json.loads(p).get("WinnerTeamNum") == payload["winner_team_num"]:
+                        return True
+                except (ValueError, AttributeError):
+                    pass
+            return False
+
+        if payload["match_id"] != match_id or not ended(
+                e["payload"] for e in payload.get("raw_events") or [] if e["event"] == "MatchEnded"):
+            return False
+        have = {r[0] for r in c.execute(
+            "SELECT DISTINCT event FROM raw_events WHERE match_id = ?", (match_id,))}
+        return bool(have) and "MatchEnded" not in have and c.execute(
+            "SELECT 1 FROM match_player_stats WHERE match_id = ? AND primary_id = ?",
+            (match_id, owner)).fetchone() is not None
 
     @staticmethod
     def _insert_player_row(c, match_id: str, r: dict, is_mvp_override: bool) -> None:
@@ -765,13 +836,19 @@ class Store:
             sql = "SELECT event, payload, received_at FROM raw_events"
             params: tuple = ()
             if since_ts is not None:
-                # Rows are written in time order, so start at the first match
-                # after since_ts by id instead of reading and sorting everything.
-                first = c.execute(
-                    "SELECT min(id) FROM raw_events WHERE event = 'MatchCreated'"
-                    " AND received_at >= ?", (since_ts,)).fetchone()[0]
-                if first is None:
-                    return 0
+                # Rows are written in time order, so find the first one after
+                # since_ts by halving the id range instead of reading everything.
+                lo, hi = c.execute("SELECT coalesce(min(id), 1), coalesce(max(id), 0) + 1"
+                                   " FROM raw_events").fetchone()
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    r = c.execute("SELECT id, received_at FROM raw_events WHERE id >= ?"
+                                  " ORDER BY id LIMIT 1", (mid,)).fetchone()
+                    if r is None or r[1] >= since_ts:
+                        hi = mid
+                    else:
+                        lo = r[0] + 1
+                first = lo
                 sql += " WHERE id >= ? ORDER BY id"
                 params = (first,)
             else:
@@ -904,11 +981,13 @@ class Store:
         # Keep BallHit events forever - they're sparse (a few per second, not
         # 30/sec like UpdateState) and we need them for kickoff tracking and
         # touch heatmaps on historical matches.
-        bulk_events = ("UpdateState", "ClockUpdatedSeconds")
+        bulk_events = ("UpdateState",)
         placeholders = ",".join(["?"] * len(bulk_events))
         cutoff = _time.time() - keep_days * 86400
         tick_cutoff = _time.time() - tick_keep_days * 86400
 
+        # Only the 30 Hz ticks go. The clock (one row a second) stays: crossbar
+        # counts need it to tell one contact from two.
         def _delete(where: str, params: tuple) -> int:
             total = 0
             while True:
@@ -923,13 +1002,20 @@ class Store:
                 if n < 5000:
                     return total
 
-        # 1) Aggregated matches: drop ticks once past the retention window.
+        # 1) Aggregated matches: drop ticks once the whole match is past the
+        #    retention window, all in one go, so no match is left with a part of
+        #    its ticks (reaggregate_matches would take that part for the game).
         with self._conn(scoped=False) as c:
             ids = [r[0] for r in c.execute(
-                "SELECT id FROM matches WHERE started_at IS NULL OR started_at < ?",
-                (tick_cutoff,))]
-        deleted_aggregated = sum(
-            _delete("match_id = ?", (i, *bulk_events, tick_cutoff)) for i in ids)
+                "SELECT id FROM matches WHERE ended_at < ?", (tick_cutoff,))]
+        deleted_aggregated = 0
+        for i in ids:
+            if stop and stop():
+                raise InterruptedError
+            with self._conn(scoped=False) as c:
+                deleted_aggregated += c.execute(
+                    f"DELETE FROM raw_events WHERE match_id = ? AND +event IN ({placeholders})",
+                    (i, *bulk_events)).rowcount or 0
 
         # 2) NULL-match-id orphans older than the cutoff (likely never going to
         #    become matches). Recent NULL events stay because the backfill may

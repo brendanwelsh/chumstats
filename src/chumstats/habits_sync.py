@@ -13,6 +13,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from . import tray_config
@@ -94,9 +95,17 @@ def main() -> int:
             req = Request(cfg.remote_url.rstrip("/") + "/api/v1/habits",
                           data=json.dumps({"match_id": mid, "habits": h}).encode(),
                           headers={"Content-Type": "application/json", "X-Chumstats-Key": cfg.api_key})
-            with urlopen(req, timeout=15) as r:
-                r.read()
-            sent += 1
+            try:
+                with urlopen(req, timeout=15) as r:
+                    r.read()
+                sent += 1
+            except HTTPError as e:
+                if e.code != 409:
+                    raise
+                # The site does not have this match yet. Try again next time,
+                # unless it is old enough that it never will.
+                if t1 > time.time() - 3 * 86400:
+                    continue
         done.add(mid)
         seen["ids"] = sorted(done)
         tmp = seen_file.with_suffix(".tmp")

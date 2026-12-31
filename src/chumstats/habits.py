@@ -13,6 +13,7 @@ VERSION = 2
 BUTTON_BITS = {"boost": 0x200, "slide": 0x100, "jump": 0x20,
                "square": 0x10, "circle": 0x40, "triangle": 0x80, "l3": 0x4000, "r3": 0x8000}
 BRAKE = 40              # L2 travel (of 255) that counts as braking
+GAP = 12.0              # the log writes a full state every 10 s; longer = pad off
 TOGETHER = 0.05         # brake and slide within 50 ms = together
 NEAR = 0.5              # a brake further than this from the slide is not part of it
 STOPS = {"GoalScored", "MatchEnded", "GoalReplayStart", "CountdownBegin", "MatchDestroyed"}
@@ -33,7 +34,11 @@ def live_spans(events, last: float) -> list[tuple[float, float]]:
 
 def presses(rows, held) -> list[tuple[float, float]]:
     out, start = [], None
+    prev = None
     for r in rows:
+        if start is not None and r[0] - prev > GAP:
+            start = None  # the pad went away while held: length unknown
+        prev = r[0]
         h = held(r)
         if h and start is None:
             start = r[0]
@@ -97,7 +102,6 @@ def pad_numbers(inputs, ticks, spans) -> dict | None:
     # The log must cover the match, not just its last minute.
     if it[0] > ts[0] + 20 or it[-1] < ts[-1] - 20:
         return None
-    minutes = len(ticks) / 1800
 
     def inside(t):
         return any(a <= t <= b for a, b in spans)
@@ -107,22 +111,29 @@ def pad_numbers(inputs, ticks, spans) -> dict | None:
         return ticks[i][1] if i >= 0 and t - ts[i] < 0.2 else None
 
     def pad(t):
-        return inputs[max(0, bisect_right(it, t) - 1)]
+        r = inputs[max(0, bisect_right(it, t) - 1)]
+        return r if abs(t - r[0]) <= GAP else None
 
-    held = empty = fast = lock = 0
+    held = empty = fast = lock = seen = 0
     for t, p in ticks:
         r = pad(t)
+        if r is None:
+            continue
+        seen += 1
         lock += abs(r[1] - 128) > 115
         if r[7] & BUTTON_BITS["boost"]:
             held += 1
             empty += not p.get("Boost") and not p.get("bBoosting")
             fast += bool(p.get("bSupersonic"))
+    if seen < 0.8 * len(ticks):
+        return None
+    minutes = seen / 1800
     down = {k: [x for x in presses(inputs, lambda r, b=b: r[7] & b) if inside(x[0])]
             for k, b in BUTTON_BITS.items()}
     down["brake"] = [x for x in presses(inputs, lambda r: r[5] >= BRAKE) if inside(x[0])]
     out = {"rates": {k: len(v) / minutes for k, v in down.items()},
            "held_empty": 100 * empty / max(1, held), "held_fast": 100 * fast / max(1, held),
-           "held": 100 * held / len(ticks), "full_steer": 100 * lock / len(ticks)}
+           "held": 100 * held / seen, "full_steer": 100 * lock / seen}
     for k in ("boost", "slide", "brake"):
         if len(down[k]) >= 5:
             out[k + "_len"] = st.median(b - a for a, b in down[k])
