@@ -161,3 +161,61 @@ def test_new_events_and_object_data_parse():
             ev, got, parsed = parse_envelope_obj({"Event": name, "Data": data}).parse_payload()
             assert (ev, got, parsed) == (name, raw, None)
             MatchAggregator().handle(ev, parsed, raw=got, received_at=1.0)
+
+
+def _tick(t, boost, score=(1, 0), clock=200, **game):
+    raw = _update(goals=score)
+    raw["Game"]["TimeSeconds"] = clock
+    raw["Game"].update(game)
+    p = raw["Players"][0]
+    p["bHasCar"] = True
+    del p["Boost"]
+    if boost is not None:
+        p["Boost"] = boost
+    return raw
+
+
+def test_missing_boost_is_an_empty_tank():
+    a = MatchAggregator()
+    for i, b in enumerate([33, 20, None, None, 100, 100]):
+        _feed(a, "UpdateState", _tick(i, b))
+    _feed(a, "MatchEnded", {"MatchGuid": GUID, "WinnerTeamNum": 0})
+    p = a.finalize().players[0]
+    assert (p.ticks_zero_boost, p.ticks_full_boost, p.boost_used) == (2, 2, 33)
+
+
+def test_player_whose_boost_is_hidden_is_not_empty():
+    a = MatchAggregator()
+    for i in range(4):
+        _feed(a, "UpdateState", _tick(i, None))
+    _feed(a, "MatchEnded", {"MatchGuid": GUID, "WinnerTeamNum": 0})
+    assert a.finalize().players[0].ticks_zero_boost == 0
+
+
+def test_leaving_early_is_never_a_win():
+    for score, clock, extra, want in [((1, 0), 200, {}, None), ((1, 2), 200, {}, 1),
+                                      ((1, 0), 0, {}, 0), ((2, 1), 30, {"bOvertime": True}, 0)]:
+        a = MatchAggregator()
+        _feed(a, "UpdateState", _tick(0, 33, (1, 0)))
+        _feed(a, "UpdateState", _tick(1, 30, score, clock, **extra))
+        s = a.finalize(force=True)
+        assert (s.winner_team_num if s else None) == want, (score, clock)
+
+
+def test_boost_fix_from_old_ticks(tmp_path):
+    from chumstats.habits import boost_fix
+    ticks = [(i, _tick(i, b)["Players"][0]) for i, b in enumerate([33, 20, None, None, 100, 100])]
+    assert boost_fix(ticks) == [2 / 6, 33]
+    a = MatchAggregator()
+    for i, b in enumerate([33, 20, 0, 0, 100, 100]):
+        _feed(a, "UpdateState", _tick(i, b))
+    _feed(a, "MatchEnded", {"MatchGuid": GUID, "WinnerTeamNum": 0})
+    st = Store(str(tmp_path / "x.db"))
+    st.save_match(a.finalize())
+    with st._conn() as c:
+        c.execute("UPDATE matches SET parser_version = 3")
+        c.execute("UPDATE match_player_stats SET ticks_zero_boost = 0, boost_used = 13")
+    st.fix_boost(GUID, {"players": {"Steam|1|0": boost_fix(ticks)}, "playlist_id": 11})
+    with st._conn() as c:
+        assert tuple(c.execute("SELECT ticks_zero_boost, boost_used, goals FROM match_player_stats").fetchone()) == (2, 33, 1)
+        assert tuple(c.execute("SELECT parser_version, playlist_id FROM matches").fetchone()) == (4, 11)

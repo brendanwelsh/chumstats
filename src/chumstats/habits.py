@@ -9,7 +9,7 @@ from __future__ import annotations
 import statistics as st
 from bisect import bisect_left, bisect_right
 
-VERSION = 1
+VERSION = 2
 BUTTON_BITS = {"boost": 0x200, "slide": 0x100, "jump": 0x20,
                "square": 0x10, "circle": 0x40, "triangle": 0x80, "l3": 0x4000, "r3": 0x8000}
 BRAKE = 40              # L2 travel (of 255) that counts as braking
@@ -148,6 +148,27 @@ def pad_numbers(inputs, ticks, spans) -> dict | None:
         k[2] += q.get("Speed") or 0
     out["slides"] = kinds
     return out
+
+
+def boost_fix(ticks) -> list[float] | None:
+    """[share of ticks near empty, boost used] the way session.py counts them:
+    every tick with the car outside replays, a missing Boost being an empty tank."""
+    n = low = 0
+    used, last = 0.0, None
+    for _, p in ticks:
+        if p.get("bHasCar") is None and p.get("Speed") is None:
+            continue
+        n += 1
+        b = p.get("Boost")
+        if b is None and p.get("bHasCar") and last is not None:
+            b = 0
+        if b is None:
+            continue
+        if last is not None and b < last:
+            used += last - b
+        last = b
+        low += b <= 12
+    return [low / n, used] if n and last is not None else None
 
 
 def match_habits(events, ticks_by_player, inputs, me: str) -> dict | None:

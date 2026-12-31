@@ -318,7 +318,7 @@ Events seen in real captures: `MatchCreated`, `MatchInitialized`, `MatchDestroye
 `ClockUpdatedSeconds`, `BallHit`, `GoalScored`, `CrossbarHit`, `StatfeedEvent`,
 `GoalReplayStart`, `GoalReplayEnd`, `GoalReplayWillEnd`, `PodiumStart`, `ReplayCreated`,
 `PlayerJoined`, `PlayerLeft`. `BoostPickup` is only sent while spectating. Since v2.76 a no-contest
-match ends with `WinnerTeamNum` -1 (not recorded) and `GoalScored` also fires in replays (counted once).
+match ends with `WinnerTeamNum` -1 (not recorded; a game left early while ahead is not recorded either, while behind it is a loss) and `GoalScored` also fires in replays (counted once).
 `Game.PlaylistId` is stored as `matches.playlist_id`.
 Note the game re‑streams `UpdateState` **during goal replays** (`bReplay=true`) carrying the
 replayed car's speed/boost — the aggregator excludes those ticks from derived stats.

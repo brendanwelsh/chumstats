@@ -38,7 +38,10 @@ from .models import (
 # can tell which matches predate a fix and need re-deriving from raw_events.
 # v3: goal-replay ticks/statfeed/crossbar excluded, event-time timestamps in
 #     offline re-aggregation, deterministic offline ids, guid-reuse dedupe.
-AGGREGATOR_VERSION = 3
+# v4: a tick without Boost is an empty tank (it was skipped, so near-empty time
+#     read about a third of the truth); no win for a game left before the end.
+AGGREGATOR_VERSION = 4
+EMPTY_TANK_VERSION = 4  # near-empty time is only right from this version on
 
 # The Stats API "Speed" field is in km/h (verified against real tick payloads:
 # it tops out at 82.8 km/h, which is 2300 uu/s -- the in-game max car speed).
@@ -504,17 +507,22 @@ class MatchAggregator:
                 if p.speed >= SUPERSONIC_THRESHOLD:
                     line.ticks_supersonic += 1
 
-            if p.boost is not None:
+            # An empty tank is left out of the tick, like a false flag (measured
+            # 12/30/2026: 767 of 775 gaps follow boost <= 5 and end at a pickup).
+            boost = p.boost
+            if boost is None and p.has_car and key in self._last_boost:
+                boost = 0
+            if boost is not None:
                 last = self._last_boost.get(key)
-                if last is not None and p.boost < last:
-                    line.boost_used += (last - p.boost)
-                self._last_boost[key] = p.boost
+                if last is not None and boost < last:
+                    line.boost_used += (last - boost)
+                self._last_boost[key] = boost
                 # "Near-empty" = low tank, not literally 0. boost <= 1 almost
                 # never fired (the metric read 0% for everyone), so use ~12
                 # (≈ one boost pad) as the low-boost threshold for future data.
-                if p.boost <= 12:
+                if boost <= 12:
                     line.ticks_zero_boost += 1
-                if p.boost >= 100:
+                if boost >= 100:
                     line.ticks_full_boost += 1
 
             if p.is_boosting:
@@ -542,6 +550,17 @@ class MatchAggregator:
             # Latest touch position per player, for shot/assist pinning at goals.
             self._last_touch_xy[name] = (x, y)
 
+    def _left_with_time_on_clock(self) -> bool:
+        g = self.last_update.game
+        return not g.is_overtime and g.time_seconds > 0 and not g.has_winner
+
+    def _my_team(self) -> int | None:
+        """The recording player's team: the feed gives Boost only for it."""
+        for p in self.last_update.players:
+            if self._player_key(p.primary_id, p.name) in self._last_boost:
+                return p.team_num
+        return None
+
     def finalize(self, force: bool = False) -> MatchSummary | None:
         """Return a MatchSummary for the match.
 
@@ -565,7 +584,13 @@ class MatchAggregator:
                 # Don't record a phantom result -- the old `s0 >= s1` defaulted
                 # every such match to a blue (team 0) win, corrupting records.
                 return None
-            self.winner_team_num = 0 if s0 > s1 else 1
+            winner = 0 if s0 > s1 else 1
+            if self._left_with_time_on_clock() and self._my_team() == winner:
+                # Skipped while ahead: the game sent no result, and leaving is
+                # not a win. While behind it stays the loss it is.
+                print(f"[session] {self.match_guid}: left early while ahead, no result recorded")
+                return None
+            self.winner_team_num = winner
             if self.ended_at is None:
                 self.ended_at = self._last_event_at or time.time()
 

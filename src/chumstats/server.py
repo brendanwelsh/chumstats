@@ -48,7 +48,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .links import match_path
-from .session import MatchSummary, SessionTotals
+from .session import EMPTY_TANK_VERSION, MatchSummary, SessionTotals
 from .arenas import arena_nice as _arena_nice
 
 
@@ -563,6 +563,12 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         except (ValueError, KeyError, TypeError):
             ok = False
         if not ok:
+            raise HTTPException(status_code=400)
+        fix = habits.pop("fix", None)
+        try:
+            if fix:
+                store.fix_boost(mid, fix)
+        except (ValueError, KeyError, TypeError, AttributeError):
             raise HTTPException(status_code=400)
         store.save_habits(mid, owner, json.dumps(habits, separators=(",", ":")))
         return {"ok": True}
@@ -3066,7 +3072,9 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
             ground = (p["ticks_on_ground"] or 0) / pos_ticks * 100
             avg_sp = p["speed_sum"] / ticks
             boost = p["boost_used"]
-            zero_pct = (p["ticks_zero_boost"] or 0) / ticks * 100
+            # Older matches counted only part of the empty time: show a dash.
+            zero_ok = m["parser_version"] >= EMPTY_TANK_VERSION
+            zero_pct = (p["ticks_zero_boost"] or 0) / ticks * 100 if zero_ok else 0
             full_pct = (p["ticks_full_boost"] or 0) / ticks * 100
             boosting_pct = (p["ticks_boosting"] or 0) / ticks * 100
             # Stacked bar visualisations - same data as before but visual.
@@ -3109,7 +3117,7 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
                 {boost_bar}
                 <ul class="rc-stat-line">
                   <li><b>{boost:.0f}</b> <span>used</span></li>
-                  <li><b>{zero_pct:.0f}%</b> <span>near-empty boost</span></li>
+                  <li><b>{f"{zero_pct:.0f}%" if zero_ok else "&mdash;"}</b> <span>near-empty boost</span></li>
                   <li><b>{full_pct:.0f}%</b> <span>at 100 boost</span></li>
                 </ul>
               </div>
@@ -3349,7 +3357,8 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
             d.update(
                 boost_used=p["boost_used"] or 0,
                 bpm=((p["boost_used"] or 0) / (duration / 60.0)) if duration > 0 else 0,
-                zero=(p["ticks_zero_boost"] or 0) / ticks * 100,
+                zero=((p["ticks_zero_boost"] or 0) / ticks * 100
+                      if m["parser_version"] >= EMPTY_TANK_VERSION else None),
                 full=(p["ticks_full_boost"] or 0) / ticks * 100,
                 avg_sp=(p["speed_sum"] or 0) / ticks,
                 sup=(p["ticks_supersonic"] or 0) / ticks * 100,
