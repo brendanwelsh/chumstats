@@ -30,6 +30,14 @@ def _print_match(s: MatchSummary, self_name: str | None) -> None:
         print(f"  you: Goals {me.goals}  Shots {me.shots}  Assists {me.assists}  Saves {me.saves}  Demos {me.demos}  ({me.score} pts){mvp}")
 
 
+def _game_open() -> bool:
+    try:
+        from .controller_log import game_running
+        return game_running()
+    except (ImportError, OSError):  # not Windows
+        return False
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     """Live pipeline: ingest -> SQLite + Discord bot + WS overlay broadcaster."""
     import threading
@@ -65,10 +73,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     except Exception:
         pass  # no RL install here (central host, non-Windows) — tray also watches
 
+    # Both housekeeping steps read the whole local DB (12 GB on 12/30/2026), which
+    # takes minutes. With the game open that is minutes of play not recorded, so
+    # they wait for a start without it.
+    busy = _game_open()
+    if busy:
+        print("[startup] Rocket League is open: recording first, housekeeping next start")
+
     # Recover any matches whose live aggregation got dropped (e.g., we were
-    # restarted mid-match). Cheap to run — only inserts NEW matches.
+    # restarted mid-match). Only inserts NEW matches.
     try:
-        recovered = store.backfill_from_raw_events()
+        recovered = 0 if busy else store.backfill_from_raw_events()
         if recovered:
             print(f"[startup] backfilled {recovered} missing match(es) from raw_events")
     except Exception as e:
@@ -77,7 +92,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     # Prune the high-rate tick events (UpdateState/ClockUpdatedSeconds) for any
     # aggregated match once they're past the retention window. Lifecycle /
     # scoring events + BallHit are kept forever so re-aggregation stays possible.
-    if not getattr(args, "no_prune", False):
+    if not busy and not getattr(args, "no_prune", False):
         try:
             result = store.prune_raw_events(keep_days=7, tick_keep_days=settings.tick_keep_days)
             n = result.get("deleted") or 0
