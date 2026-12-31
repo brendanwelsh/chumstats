@@ -456,6 +456,18 @@ class Store:
                 "SELECT 1 FROM matches WHERE id = ? LIMIT 1", (match_id,)
             ).fetchone() is not None
 
+    def resolve_match_id(self, prefix: str) -> str | None:
+        """Full match id for a short link. Exact id wins; otherwise the newest
+        match whose id starts with the prefix (6+ hex characters)."""
+        with self._conn() as c:
+            row = c.execute("SELECT id FROM matches WHERE id = ?", (prefix,)).fetchone()
+            if row is None and len(prefix) >= 6 and all(
+                    ch in "0123456789abcdefABCDEF" for ch in prefix):
+                row = c.execute(
+                    "SELECT id FROM matches WHERE id LIKE ? ORDER BY started_at DESC LIMIT 1",
+                    (prefix + "%",)).fetchone()
+        return row[0] if row else None
+
     def save_raw_event(self, received_at: float, match_id: str | None, event: str, payload: str) -> None:
         with self._conn(scoped=False) as c:
             c.execute(

@@ -19,6 +19,7 @@ from io import BytesIO
 import discord
 
 from .goalmap import render_goal_map_png
+from .links import match_path
 from .session import MatchSummary, SessionTotals
 
 log = logging.getLogger("chumstats.bot")
@@ -396,7 +397,7 @@ def build_match_embed(
     # title-link alone is easy to miss).
     embed_url = None
     if public_url and s.match_id:
-        embed_url = f"{public_url.rstrip('/')}/match/{s.match_id}"
+        embed_url = public_url.rstrip("/") + match_path(s.match_id)
         description = f"🔗 [View full match details]({embed_url})\n" + description
 
     embed = discord.Embed(
@@ -458,7 +459,7 @@ def build_match_embed(
         if public_url and recent.get("form_games"):
             base = public_url.rstrip("/")
             form = [
-                f"[{'🟢' if g['won'] else '🔴'}]({base}/match/{g['match_id']})"
+                f"[{'🟢' if g['won'] else '🔴'}]({base}{match_path(g['match_id'])})"
                 if g.get("match_id") else ("🟢" if g["won"] else "🔴")
                 for g in recent["form_games"]
             ]

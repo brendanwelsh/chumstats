@@ -47,6 +47,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .links import match_path
 from .session import MatchSummary, SessionTotals
 from .arenas import arena_nice as _arena_nice
 
@@ -491,10 +492,26 @@ def make_app(broadcaster: Broadcaster, *, store=None,
             sort=sort, is_self=False, all_matches=all_matches,
         ))
 
-    @_gated_get("/match/{match_id}")
-    async def match_page(match_id: str):
+    @_gated_get("/m/{short_id}")
+    async def match_page_short(short_id: str):
+        """Short match link. An 8-character prefix finds the match; a full id works too."""
         if store is None:
             return HTMLResponse("<p>No DB configured</p>")
+        match_id = store.resolve_match_id(short_id) or short_id
+        return _match_response(match_id)
+
+    @_gated_get("/match/{match_id}")
+    async def match_page(match_id: str):
+        """Old long link: keeps working and moves on to the short one."""
+        from fastapi.responses import RedirectResponse
+        if store is None:
+            return HTMLResponse("<p>No DB configured</p>")
+        path = match_path(match_id)
+        if store.resolve_match_id(path.rsplit("/", 1)[-1]) == match_id:
+            return RedirectResponse(path, status_code=302)
+        return _match_response(match_id)
+
+    def _match_response(match_id: str) -> HTMLResponse:
         # _page_wrap(status=...) can't set the HTTP status (it returns a str),
         # so give the "Match not found" page its real 404 here.
         with store._conn() as con:
@@ -2281,7 +2298,7 @@ def _match_history_html(store, primary_id: str | None, name: str | None, *,
                      else '<span class="chip">Offline</span>')
         mvp_html = _mvp_cell_html(mvps.get(r["id"]), viewer_is_mvp=bool(r["is_mvp"]))
         body_rows.append(f"""
-          <tr class="match-row {'win' if won else 'loss'}" onclick="window.location='/match/{quote(r['id'], safe='')}'">
+          <tr class="match-row {'win' if won else 'loss'}" onclick="window.location='{match_path(r['id'])}'">
             <td><span class="badge {'win' if won else 'loss'}">{'W' if won else 'L'}</span></td>
             <td class="dim"><time datetime="{ts_iso}">{ts_fallback}</time></td>
             <td class="score-cell">
@@ -2594,7 +2611,7 @@ def _all_matches_html(store, *, include_bots=True, mode_filter=None,
         c1 = "vs-score win" if w == 1 else "vs-score"
         mvp = _mvp_cell_html(mvp_map.get(r["id"]), viewer_is_mvp=False)
         body_rows.append(
-            f'<tr class="row click match-row" onclick="window.location=\'/match/{quote(r["id"], safe="")}\'">'
+            f'<tr class="row click match-row" onclick="window.location=\'{match_path(r["id"])}\'">'
             f'<td class="dim tnum"><time datetime="{ts_iso}">{ts_fb}</time></td>'
             f'<td class="score-cell"><div class="vs-line">'
             f'<span class="vs-team blue">Blue</span><span class="{c0}">{r["team0_score"]}</span>'
@@ -2682,7 +2699,7 @@ def _history_page_html(store, primary_id, name, *,
         # Generic Blue / Orange labels keep the cell narrow regardless of how
         # long the actual club tag is. Hover the label to see the full tag.
         body_rows.append(f"""
-          <tr class="row click match-row {'win' if won else 'loss'}" onclick="window.location='/match/{quote(r['id'], safe='')}'">
+          <tr class="row click match-row {'win' if won else 'loss'}" onclick="window.location='{match_path(r['id'])}'">
             <td><span class="badge {'win' if won else 'loss'}">{'W' if won else 'L'}</span></td>
             <td class="dim tnum"><time datetime="{ts_iso}">{ts_fallback}</time></td>
             <td class="score-cell">
@@ -6462,7 +6479,7 @@ def _club_detail_html(store, club_name: str,
         their_score = r["team1_score"] if r["my_team"] == 0 else r["team0_score"]
         my_team_name = (r["team0_name"] if r["my_team"] == 0 else r["team1_name"]) or "us"
         match_rows.append(f"""
-          <tr class="row click match-row {'win' if won else 'loss'}" onclick="window.location='/match/{quote(r['id'], safe='')}'">
+          <tr class="row click match-row {'win' if won else 'loss'}" onclick="window.location='{match_path(r['id'])}'">
             <td><span class="badge {'win' if won else 'loss'}">{'W' if won else 'L'}</span></td>
             <td class="dim tnum"><time datetime="{ts_iso}">{ts_fall}</time></td>
             <td class="score-cell"><b class="tnum">{my_score}</b> <span class="dim">vs</span> <b class="tnum">{their_score}</b></td>
@@ -6803,7 +6820,7 @@ def _clan_page_html(store, members: list[str], *, self_name: str | None = None,
         )
         match_rows.append(f"""
           <tr class="row click match-row {'win' if won else 'loss'}"
-              onclick="window.location='/match/{quote(cm['id'], safe='')}'">
+              onclick="window.location='{match_path(cm['id'])}'">
             <td><span class="badge {'win' if won else 'loss'}">{'W' if won else 'L'}</span></td>
             <td class="dim tnum"><time datetime="{ts_iso}">{ts_fallback}</time></td>
             <td class="score-cell">

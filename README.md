@@ -41,7 +41,7 @@ central host for the whole group (see [Deployment](#deployment-one-machine-or-a-
 
 <table>
   <tr>
-    <td width="50%" align="center"><img src="docs/images/match.png" alt="Single match box score — both teams, full per-player stat line, MVP"><br><b>Match</b> <code>/match/&lt;id&gt;</code> — the full box score</td>
+    <td width="50%" align="center"><img src="docs/images/match.png" alt="Single match box score — both teams, full per-player stat line, MVP"><br><b>Match</b> <code>/m/&lt;id&gt;</code> — the full box score</td>
     <td width="50%" align="center"><img src="docs/images/timeline.png" alt="Match timeline — every goal, save, demo and crossbar hit in order, with goal speeds and assists"><br><b>Timeline</b> — every goal / save / demo, with goal speeds</td>
   </tr>
   <tr>
