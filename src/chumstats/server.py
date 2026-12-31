@@ -532,6 +532,41 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         if store is None or not _admin_password():
             raise HTTPException(status_code=404)
 
+    # Private page. Anyone who is not logged in as admin gets the ordinary 404.
+    @_gated_get("/controls", include_in_schema=False)
+    async def controls_page(request: Request, by: str = "score"):
+        if store is None or not _is_admin(request):
+            raise HTTPException(status_code=404)
+        from .habits_page import body
+        owner = os.environ.get("RL_PLAYER_PRIMARY_ID") or self_primary_id or ""
+        by = by if by in ("score", "result") else "score"
+        page = _page_wrap("Controls", body(store.list_habits(owner), by), with_sidebar=False)
+        return HTMLResponse(page, headers={"Cache-Control": "private, no-store",
+                                           "X-Robots-Tag": "noindex"})
+
+    @_gated_post("/api/v1/habits", include_in_schema=False)
+    async def api_habits(request: Request,
+                         x_chumstats_key: str | None = Header(default=None, alias="X-Chumstats-Key")) -> dict:
+        """His own PC sends one match's habits. Only the server owner's key is accepted."""
+        owner = os.environ.get("RL_PLAYER_PRIMARY_ID") or self_primary_id or ""
+        user = store.get_user_by_api_key(x_chumstats_key) if store and x_chumstats_key else None
+        if not user or not owner or user["primary_id"] != owner:
+            raise HTTPException(status_code=404)
+        raw = await request.body()
+        if len(raw) > 20000:
+            raise HTTPException(status_code=413)
+        try:
+            d = json.loads(raw)
+            mid, habits = d["match_id"], d["habits"]
+            ok = (isinstance(mid, str) and 8 <= len(mid) <= 64
+                  and float(habits["car"]["minutes"]) > 0)
+        except (ValueError, KeyError, TypeError):
+            ok = False
+        if not ok:
+            raise HTTPException(status_code=400)
+        store.save_habits(mid, owner, json.dumps(habits, separators=(",", ":")))
+        return {"ok": True}
+
     @_gated_get("/admin")
     async def admin_page(request: Request, saved: int = 0):
         _admin_enabled()
@@ -552,7 +587,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         resp = RedirectResponse(url="/admin", status_code=303)
         secure = (request.headers.get("x-forwarded-proto") or request.url.scheme) == "https"
         resp.set_cookie(_ADMIN_COOKIE, _admin_token(_admin_password()), max_age=30 * 86400,
-                        httponly=True, samesite="strict", secure=secure, path="/")
+                        httponly=True, samesite="lax", secure=secure, path="/")
         return resp
 
     @_gated_post("/admin/logout")
@@ -7263,7 +7298,8 @@ def _admin_page_html(*, authed: bool, since: float | None = None,
     ok = ('<p style="color:var(--good, #4c8);font-weight:600;margin:6px 0 0">Saved.</p>'
           if saved else "")
     return _page_wrap("Admin", f"""
-      <h1>Admin</h1>{ok}
+      <h1>Admin</h1>
+      <p style="margin:12px 0"><a href="/controls" style="color:var(--accent)">Controls</a></p>{ok}
       <div class="card" style="margin-top:14px;max-width:680px">
         <div class="section-title"><span>Stats start point</span></div>
         <p style="margin:6px 0 12px">Every page, leaderboard and the Discord bot count

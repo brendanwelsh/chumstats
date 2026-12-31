@@ -209,9 +209,27 @@ if sys.platform == "win32":
         playing = {"on": game_running()}
 
         def watch() -> None:
+            """Notice the game opening and closing; every 3 minutes of play, and
+            once after it closes, send finished matches to the private page."""
+            import subprocess
+            job, due = None, time.time() + 60
             while True:
                 time.sleep(10)
-                playing["on"] = game_running()
+                was, playing["on"] = playing["on"], game_running()
+                if was and not playing["on"]:
+                    due = time.time() + 30
+                elif playing["on"] and due is None:
+                    due = time.time() + 180
+                if due and time.time() >= due and (job is None or job.poll() is not None):
+                    due = None
+                    try:
+                        job = subprocess.Popen(
+                            [sys.executable, "-m", "chumstats.habits_sync"],
+                            cwd=str(Path(__file__).resolve().parents[2]),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, creationflags=0x08000000 | 0x40)
+                    except OSError:
+                        pass
 
         threading.Thread(target=watch, daemon=True).start()
         while True:
