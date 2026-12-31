@@ -44,7 +44,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     from dataclasses import asdict
 
     settings = Settings.from_env()
-    store = Store(args.db or settings.db_path)
+    store = Store(args.db or settings.db_path, repair=False)
     session = SessionTracker(
         self_primary_id=args.primary_id or settings.player_primary_id,
         self_name=args.me or settings.player_name,
@@ -74,7 +74,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         pass  # no RL install here (central host, non-Windows) — tray also watches
 
     # Both housekeeping steps read the whole local DB (12 GB on 12/30/2026), which
-    # takes minutes. With the game open that is minutes of play not recorded, so
+    # takes a while. With the game open that is minutes of play not recorded, so
     # they wait for a start without it.
     busy = _game_open()
     if busy:
@@ -83,7 +83,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     # Recover any matches whose live aggregation got dropped (e.g., we were
     # restarted mid-match). Only inserts NEW matches.
     try:
-        recovered = 0 if busy else store.backfill_from_raw_events()
+        recovered = 0 if busy else store.backfill_from_raw_events(since_ts=time.time() - 3 * 86400)
         if recovered:
             print(f"[startup] backfilled {recovered} missing match(es) from raw_events")
     except Exception as e:
@@ -94,7 +94,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     # scoring events + BallHit are kept forever so re-aggregation stays possible.
     if not busy and not getattr(args, "no_prune", False):
         try:
-            result = store.prune_raw_events(keep_days=7, tick_keep_days=settings.tick_keep_days)
+            result = store.prune_raw_events(keep_days=7, tick_keep_days=settings.tick_keep_days,
+                                            vacuum=False)
             n = result.get("deleted") or 0
             if n:
                 before = result.get("bytes_before") or 0
