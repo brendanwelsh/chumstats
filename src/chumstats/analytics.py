@@ -362,8 +362,9 @@ def filtered_store(store, primary_id: str | None, name: str | None, *,
                    window_days: int | None = None, include_bots: bool = False,
                    last_n: int | None = None):
     """The store cut down to one player's matches that pass the filters, so every
-    block on a page counts the same games."""
-    where, args = ("p.primary_id = ?", [primary_id]) if primary_id else ("p.name = ?", [name])
+    block on a page counts the same games. No player = everybody's matches."""
+    where, args = (("p.primary_id = ?", [primary_id]) if primary_id
+                   else ("p.name = ?", [name]) if name else ("1", []))
     if not include_bots:
         where += (" AND NOT EXISTS (SELECT 1 FROM match_player_stats x"
                   " WHERE x.match_id = m.id AND x.is_bot = 1)")
