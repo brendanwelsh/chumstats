@@ -216,3 +216,28 @@ def test_name_split_across_packets():
     d = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
     b = "Zoë".encode()
     assert d(b[:3]) + d(b[3:]) == "Zoë"
+
+
+def test_field_average_is_not_only_his_matches(tmp_path):
+    from fastapi.testclient import TestClient
+    from chumstats.server import Broadcaster, make_app
+    st = Store(tmp_path / "t.db")
+    for i in range(5):
+        st.save_match(_summary(f"M{i}", 2, 1, started=time.time() - 9000 + 600 * i))
+        s = _summary(f"X{i}", 6, 1, started=time.time() - 90000 + 600 * i)
+        s.players = [PlayerLine(name="z", primary_id="Steam|9|0", team_num=0, goals=6)]
+        st.save_match(s)
+    c = TestClient(make_app(Broadcaster(), store=st, self_primary_id=ME, self_name="me"))
+    assert "field average 4.00" in c.get("/player/me").text
+
+
+def test_narrowed_store_takes_any_match_id(tmp_path):
+    st = Store(tmp_path / "t.db")
+    odd = "it's \"odd\" é"
+    for mid in (odd, "B"):
+        st.save_match(_summary(mid, 2, 1))
+    with st.narrowed([odd])._conn() as c:
+        assert [r[0] for r in c.execute("SELECT id FROM matches")] == [odd]
+        assert c.execute("SELECT COUNT(*) FROM match_player_stats").fetchone()[0] == 1
+    with st.narrowed([])._conn() as c:
+        assert c.execute("SELECT COUNT(*) FROM matches").fetchone()[0] == 0

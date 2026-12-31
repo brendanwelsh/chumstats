@@ -383,9 +383,10 @@ class Store:
     @staticmethod
     def _apply_stats_scope(con, since: float | None, only: tuple | None = None) -> None:
         if only is not None:  # already picked from the scoped matches
-            con.execute("CREATE TEMP TABLE _only (id TEXT PRIMARY KEY) WITHOUT ROWID")
-            con.executemany("INSERT OR IGNORE INTO _only VALUES (?)", [(i,) for i in only])
-            ids = "SELECT id FROM temp._only"
+            # As text, not a temp table: some blocks open a connection per match
+            # and never read these views.
+            ids = "SELECT value FROM json_each('{}')".format(
+                json.dumps(only).replace("'", "''"))
         else:
             # numeric literal; views can't take bound params
             ids = f"SELECT id FROM main.matches WHERE started_at >= {float(since)!r}"

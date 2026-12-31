@@ -464,9 +464,11 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         cut = filtered_store(store, pid or None, name, mode_filter=mode_filter,
                              platform_filter=platform or None, window_days=window_days,
                              include_bots=bool(include_bots))
+        # "The field" is everyone in this mode, not only the people he played.
+        field = filtered_store(store, None, None, mode_filter=mode_filter, include_bots=True)
         d = build_dashboard(cut, primary_id=pid or None, name=name,
                             include_bots=bool(include_bots))
-        return HTMLResponse(_dashboard_html(d, store=cut, name=name,
+        return HTMLResponse(_dashboard_html(d, store=cut, name=name, field_store=field,
                                             primary_id=pid or None, is_self=False,
                                             include_bots=bool(include_bots)))
 
@@ -1737,7 +1739,8 @@ _PLAYBACK_CACHE: dict[tuple, dict] = {}
 def _cached_playback(store, match_id: str) -> dict | None:
     """_build_playback_data for one match, cached on (db, match, last raw id) so
     lifetime maps don't re-parse unchanged matches on every page view."""
-    with store._conn() as con:
+    # Callers list the matches from the scoped tables; one row by id needs no scope.
+    with store._conn(scoped=False) as con:
         m = con.execute("SELECT started_at, team0_name, team1_name FROM matches WHERE id = ?",
                         (match_id,)).fetchone()
         if not m:
@@ -2115,8 +2118,9 @@ def _player_ball_section_html(store, name: str | None) -> str:
 
 
 def _radar_block_for_player(store, primary_id: str | None, name: str | None,
-                            *, include_bots: bool = True) -> str:
-    """Compute the dashboard radar for one player and wrap it in HTML."""
+                            *, include_bots: bool = True, field_store=None) -> str:
+    """Compute the dashboard radar for one player and wrap it in HTML.
+    field_store = where the field averages come from (default: the same store)."""
     if not store or (not primary_id and not name):
         return ""
     where = "primary_id = ?" if primary_id else "name = ?"
@@ -2138,6 +2142,7 @@ def _radar_block_for_player(store, primary_id: str | None, name: str | None,
                 COUNT(*)     AS n
             FROM match_player_stats WHERE {where}{bot_filter}
         """, (arg,)).fetchone()
+    with (field_store or store)._conn() as con:
         # Reference = the field of per-player per-match averages (regulars only).
         # Scaling against the best regular's average (not a freak single game)
         # keeps the bars meaningful instead of a tiny blob near zero.
@@ -3581,7 +3586,7 @@ def _build_playback_data(store, match_id: str, started_at: float,
         py = pad_y + ((rx + rl_wid / 2) / rl_wid) * pitch_h
         return round(px, 1), round(py, 1)
 
-    with store._conn() as con:
+    with store._conn(scoped=False) as con:
         rows = con.execute(
             "SELECT id, received_at, event, payload FROM raw_events "
             "WHERE match_id = ? AND event IN "
@@ -11189,10 +11194,11 @@ def _overlay_picker_html(host: str, friend_mode: bool = False) -> str:
 
 def _dashboard_html(d, store=None, primary_id: str | None = None,
                     name: str | None = None, is_self: bool = False,
-                    include_bots: bool = False) -> str:
+                    include_bots: bool = False, field_store=None) -> str:
     """Render the Dashboard dataclass into a single-file HTML page."""
     kpis = _kpi_tiles_from_dashboard(d)
-    radar = _radar_block_for_player(store, primary_id, name, include_bots=include_bots)
+    radar = _radar_block_for_player(store, primary_id, name, include_bots=include_bots,
+                                    field_store=field_store)
     history = _match_history_html(store, primary_id, name, limit=8, include_bots=include_bots)
     ball_section = _player_ball_section_html(store, name) if (store and name) else ""
     form_section = _recent_form_html(store, primary_id, name, include_bots=include_bots)
