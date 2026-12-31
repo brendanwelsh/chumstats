@@ -228,7 +228,7 @@ def _last_n_stats(store, primary_id: str | None, n: int = 10) -> dict | None:
                        mps.goals, mps.assists, mps.saves, mps.shots, mps.demos
                 FROM match_player_stats mps
                 JOIN matches m ON m.id = mps.match_id
-                WHERE mps.primary_id = ?
+                WHERE mps.primary_id = ? AND m.winner_team_num IN (0, 1)
                 ORDER BY m.started_at DESC
                 LIMIT ?
             """, (primary_id, n)).fetchall()
@@ -367,7 +367,8 @@ def build_match_embed(
     # Game length from the in-game clock (regulation + overtime); fall back to
     # the wall/tick duration only when no clock was captured. Normal games show
     # the full match length; OT games add the extra time and an "OT" tag.
-    game_secs = (s.regulation_seconds + s.overtime_seconds) or s.duration_seconds
+    game_secs = ((s.regulation_seconds + s.overtime_seconds - s.clock_left)
+                 or s.duration_seconds)
     duration_str = ""
     if game_secs:
         mm = int(game_secs // 60); ss = int(game_secs % 60)

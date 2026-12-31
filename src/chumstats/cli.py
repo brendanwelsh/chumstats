@@ -181,6 +181,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 owner_primary_id=args.primary_id or settings.player_primary_id,
                 store=store,   # for raw_events attachment
                 full_raw=settings.sync_full_raw,
+                rebuild=_reconstruct_summary,
             )
             sync_task = asyncio.create_task(syncer.run())
 

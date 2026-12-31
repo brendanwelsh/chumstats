@@ -22,6 +22,8 @@ from .session import MatchSummary, AGGREGATOR_VERSION
 log = logging.getLogger("chumstats.sync")
 
 RETRY_DELAYS = (1.0, 2.0, 4.0)  # seconds between attempts
+CATCH_UP_EVERY = 600.0          # look for matches that never got through
+CATCH_UP_DAYS = 3
 
 # HTTP timeouts for the upload POST. The upload runs on the syncer's own asyncio
 # drain task — never the ingest reader/worker thread — and the ingest worker only
@@ -86,7 +88,7 @@ class MatchSyncer:
     """Enqueue MatchSummary → POST to central server. Drained by an async task."""
 
     def __init__(self, remote_url: str, api_key: str, owner_primary_id: str,
-                 store=None, full_raw: bool = False) -> None:
+                 store=None, full_raw: bool = False, rebuild=None) -> None:
         self.remote_url = remote_url.rstrip("/") + "/api/v1/match-summary"
         self.api_key = api_key
         self.owner_primary_id = owner_primary_id
@@ -94,6 +96,9 @@ class MatchSyncer:
         # full_raw: also ship the 30 Hz UpdateState tick firehose so the central
         # server is a complete raw archive (re-derivable). Default off = summary.
         self.full_raw = full_raw
+        # rebuild(store, match_id) -> MatchSummary: turns on catching up on matches
+        # that failed to upload (site down) or were recovered at start.
+        self.rebuild = rebuild
         self.queue: asyncio.Queue[MatchSummary] = asyncio.Queue()
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -128,14 +133,41 @@ class MatchSyncer:
         self._loop = asyncio.get_running_loop()
         mode = "FULL raw (ticks included)" if self.full_raw else "summary"
         print(f"[sync] enabled ({mode}) -> {self.remote_url}")
+        catch_up_at = 0.0
         while True:
-            summary = await self.queue.get()
+            if self.rebuild and self.store and self.queue.empty() and time.monotonic() >= catch_up_at:
+                catch_up_at = time.monotonic() + CATCH_UP_EVERY
+                await self._catch_up()
+            try:
+                summary = await asyncio.wait_for(
+                    self.queue.get(), CATCH_UP_EVERY if self.rebuild else None)
+            except asyncio.TimeoutError:
+                continue
             try:
                 await self._post_with_retry(summary)
             except Exception:
                 log.exception("sync drain loop error")
             finally:
                 self.queue.task_done()
+
+    async def _catch_up(self) -> None:
+        try:
+            ids = await asyncio.to_thread(
+                self.store.not_uploaded, self.owner_primary_id,
+                time.time() - CATCH_UP_DAYS * 86400)
+            for mid in ids:
+                s = await asyncio.to_thread(self.rebuild, self.store, mid)
+                if s:
+                    self.queue.put_nowait(s)
+        except Exception:
+            log.exception("could not look for matches still to upload")
+
+    def _answered(self, match_id: str) -> None:
+        if self.rebuild and self.store:
+            try:
+                self.store.mark_uploaded(match_id)
+            except Exception:
+                log.exception("could not note the upload of %s", match_id)
 
     async def _post_with_retry(self, summary: MatchSummary) -> None:
         payload = build_payload(summary, self.owner_primary_id)
@@ -155,6 +187,7 @@ class MatchSyncer:
                 resp = await asyncio.to_thread(self._do_post, body)
                 status = resp.get("status_code", 0)
                 if 200 <= status < 300:
+                    self._answered(summary.match_id)
                     body_json = resp.get("body") or {}
                     print(f"[sync] uploaded {summary.match_id[:8]}... "
                           f"(created={body_json.get('created_match')}, "
@@ -168,6 +201,7 @@ class MatchSyncer:
                     # fail the same way, so retrying only delays the next upload.
                     log.error("sync rejected %s (status %s): %s",
                               summary.match_id, status, resp.get("body"))
+                    self._answered(summary.match_id)
                     return
                 last_err = RuntimeError(f"HTTP {status}: {resp.get('body')}")
             except (URLError, OSError) as e:

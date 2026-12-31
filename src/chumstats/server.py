@@ -45,10 +45,11 @@ from urllib.parse import quote
 from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
+from .analytics import TEAM_SIZE_SQL, window_start
 from .links import match_path
-from .session import EMPTY_TANK_VERSION, MatchSummary, SessionTotals
+from .session import EARLY_END, EMPTY_TANK_VERSION, MatchSummary, SessionTotals
 from .arenas import arena_nice as _arena_nice
 
 
@@ -67,10 +68,32 @@ _Text  = Annotated[str, Field(max_length=200)]
 _Tag   = Annotated[str, Field(max_length=32)]
 
 
+# A real match time: seconds, not milliseconds, and not in the future. One bad
+# value would crash every page that lists the match.
+def _when(v: float) -> float:
+    if not 0 <= v <= time.time() + 86400:
+        raise ValueError("not a match time in unix seconds")
+    return v
+
+
+def _object_json(v: str) -> str:
+    """Raw events are read back as JSON objects all over the site."""
+    try:
+        ok = isinstance(json.loads(v), dict)
+    except (ValueError, RecursionError):
+        ok = False
+    if not ok:
+        raise ValueError("payload is not a JSON object")
+    return v
+
+
+_When = Annotated[float, Field(allow_inf_nan=False), AfterValidator(_when)]
+
+
 class RawEventUpload(BaseModel):
     # Typed so a malformed entry is a 422, not a KeyError/500 the client retries.
     event: Annotated[str, Field(max_length=64)]
-    payload: Annotated[str, Field(max_length=1_000_000)]
+    payload: Annotated[str, Field(max_length=1_000_000), AfterValidator(_object_json)]
 
 
 class PlayerRowUpload(BaseModel):
@@ -102,8 +125,8 @@ class PlayerRowUpload(BaseModel):
 
 class MatchSummaryUpload(BaseModel):
     match_id: _Text
-    started_at: _Secs
-    ended_at: _Secs
+    started_at: _When
+    ended_at: _When
     arena: _Text
     team0_score: Annotated[int, Field(ge=0, le=1000)]
     team1_score: Annotated[int, Field(ge=0, le=1000)]
@@ -395,7 +418,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         record; fall back to name-only for id-less links."""
         if store is None:
             return HTMLResponse("<p>No DB configured</p>")
-        from .analytics import build_dashboard
+        from .analytics import build_dashboard, filtered_store
         mode_filter = mode if mode in (1, 2, 3, 4) else None
         window_days = {"today": 1, "7d": 7, "30d": 30}.get(window or "", None)
         d = build_dashboard(store, primary_id=pid or None, name=name,
@@ -438,7 +461,12 @@ def make_app(broadcaster: Broadcaster, *, store=None,
                   <p class="caption">Try a wider window or another mode, or
                   <a href="{html.escape(clear)}">clear filters</a>.</p>"""))
             return HTMLResponse(_not_found_html(name), status_code=404)
-        return HTMLResponse(_dashboard_html(d, store=store, name=name,
+        cut = filtered_store(store, pid or None, name, mode_filter=mode_filter,
+                             platform_filter=platform or None, window_days=window_days,
+                             include_bots=bool(include_bots))
+        d = build_dashboard(cut, primary_id=pid or None, name=name,
+                            include_bots=bool(include_bots))
+        return HTMLResponse(_dashboard_html(d, store=cut, name=name,
                                             primary_id=pid or None, is_self=False,
                                             include_bots=bool(include_bots)))
 
@@ -564,6 +592,10 @@ def make_app(broadcaster: Broadcaster, *, store=None,
             ok = False
         if not ok:
             raise HTTPException(status_code=400)
+        if not store.has_match(mid):
+            # Its upload is late or was merged into another id. Say so, or the PC
+            # would tick it off and the boost repair would be lost.
+            raise HTTPException(status_code=409, detail="match not here yet")
         fix = habits.pop("fix", None)
         try:
             if fix:
@@ -864,7 +896,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
             raise HTTPException(status_code=403,
                                 detail="self-registration is disabled (no join password set on the server)")
         # Constant-time compare so the single shared password can't be probed.
-        if not hmac.compare_digest(payload.join_password.strip(), join_pw):
+        if not hmac.compare_digest(payload.join_password.strip().encode(), join_pw.encode()):
             raise HTTPException(status_code=403, detail="wrong join password")
         if not payload.primary_id or payload.primary_id.startswith("Unknown"):
             raise HTTPException(status_code=400,
@@ -2214,21 +2246,14 @@ def _match_history_rows(store, primary_id: str | None, name: str | None,
         where_clauses.append(
             "NOT EXISTS (SELECT 1 FROM match_player_stats x WHERE x.match_id = m.id AND x.is_bot = 1)"
         )
-    team_size_sql = """(
-        SELECT MAX(c) FROM (
-            SELECT team_num, COUNT(*) AS c
-            FROM match_player_stats
-            WHERE match_id = m.id
-            GROUP BY team_num
-        )
-    )"""
+    team_size_sql = TEAM_SIZE_SQL
     if mode_filter is not None:
         where_clauses.append(f"{team_size_sql} = ?")
         args.append(mode_filter)
     if window_days and window_days > 0:
         import time as _time
         where_clauses.append("m.started_at >= ?")
-        args.append(_time.time() - window_days * 86400)
+        args.append(window_start(window_days))
     if platform_filter:
         where_clauses.append(
             "EXISTS (SELECT 1 FROM match_player_stats op2 WHERE op2.match_id = m.id "
@@ -2330,7 +2355,7 @@ def _match_history_html(store, primary_id: str | None, name: str | None, *,
     body_rows: list[str] = []
     for r in rows:
         won = r["team_num"] == r["winner_team_num"]
-        ts_iso = datetime.fromtimestamp(r["started_at"]).isoformat() if r["started_at"] else ""
+        ts_iso = datetime.fromtimestamp(r["started_at"]).astimezone().isoformat() if r["started_at"] else ""
         ts_fallback = datetime.fromtimestamp(r["started_at"]).strftime("%b %d, %Y") if r["started_at"] else "—"
         arena = _arena_nice(r["arena"] or "")
         # Online is the default ~95% of matches and reads as noise; only flag
@@ -2380,7 +2405,8 @@ def _match_history_html(store, primary_id: str | None, name: str | None, *,
         return table_html
     # "View all" goes to this subject's full history (?pid=), so it works on any
     # player's profile — not just the configured owner.
-    view_all = f"/history?pid={quote(primary_id, safe='')}" if primary_id else "/history"
+    view_all = f"/history?pid={quote(primary_id, safe='')}" if primary_id else (
+        f"/history?name={quote(name, safe='')}" if name else "/history")
     return f"""
       <section>
         <h2>Recent matches <a href="{view_all}" class="see-all">view all</a></h2>
@@ -2433,10 +2459,7 @@ def _players_directory_html(store, self_primary_id: str | None = None,
     inner_clauses: list[str] = []
     inner_params: list = []
     if mode_filter is not None:
-        inner_clauses.append(f"""(SELECT MAX(c) FROM (
-            SELECT team_num, COUNT(*) AS c FROM match_player_stats
-            WHERE match_id = m.id GROUP BY team_num
-        )) = {int(mode_filter)}""")
+        inner_clauses.append(f"""{TEAM_SIZE_SQL} = {int(mode_filter)}""")
     if platform_filter:
         # All-players directory: filter to players ON this platform (their own
         # account platform) — the intuitive meaning here, not the opponent-
@@ -2447,7 +2470,7 @@ def _players_directory_html(store, self_primary_id: str | None = None,
         inner_params.append(platform_filter)
     if window_days and window_days > 0:
         import time as _time
-        cutoff = _time.time() - window_days * 86400
+        cutoff = window_start(window_days)
         inner_clauses.append(f"m.started_at >= {cutoff}")
     # Always drop physically-impossible (corrupt) matches from the leaderboard,
     # independent of the bot filter — a bad upload shouldn't inflate any total.
@@ -2607,14 +2630,13 @@ def _all_matches_html(store, *, include_bots=True, mode_filter=None,
                       window_days=None, platform_filter=None, sort="recent") -> str:
     """Neutral ALL-MATCHES view (the default Matches page): every recorded match —
     score, arena, mode, MVP — not tied to any one player. No per-player stat line."""
-    ts_sql = ("(SELECT MAX(c) FROM (SELECT team_num, COUNT(*) c FROM "
-              "match_player_stats WHERE match_id=m.id GROUP BY team_num))")
+    ts_sql = TEAM_SIZE_SQL
     clauses, args = [], []
     if mode_filter is not None:
         clauses.append(f"{ts_sql} = ?"); args.append(mode_filter)
     if window_days and window_days > 0:
         import time as _t
-        clauses.append("m.started_at >= ?"); args.append(_t.time() - window_days * 86400)
+        clauses.append("m.started_at >= ?"); args.append(window_start(window_days))
     if not include_bots:
         clauses.append("NOT EXISTS (SELECT 1 FROM match_player_stats x "
                        "WHERE x.match_id=m.id AND x.is_bot=1)")
@@ -2644,7 +2666,7 @@ def _all_matches_html(store, *, include_bots=True, mode_filter=None,
             mvp_map.setdefault(mr["match_id"], dict(mr))
     body_rows = []
     for r in rows:
-        ts_iso = datetime.fromtimestamp(r["started_at"]).isoformat() if r["started_at"] else ""
+        ts_iso = datetime.fromtimestamp(r["started_at"]).astimezone().isoformat() if r["started_at"] else ""
         ts_fb = datetime.fromtimestamp(r["started_at"]).strftime("%b %d, %Y") if r["started_at"] else "—"
         sz = r["team_size"]; mode_lbl = f"{sz}v{sz}" if sz else ""
         w = r["winner_team_num"]
@@ -2721,7 +2743,7 @@ def _history_page_html(store, primary_id, name, *,
     body_rows: list[str] = []
     for r in rows:
         won = r["team_num"] == r["winner_team_num"]
-        ts_iso = datetime.fromtimestamp(r["started_at"]).isoformat() if r["started_at"] else ""
+        ts_iso = datetime.fromtimestamp(r["started_at"]).astimezone().isoformat() if r["started_at"] else ""
         ts_fallback = datetime.fromtimestamp(r["started_at"]).strftime("%b %d, %Y") if r["started_at"] else "—"
         # Hide "Online" mode (it's the default ~95% of matches); only chip
         # when the match was offline.
@@ -2869,7 +2891,7 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
     # Render the start timestamp as ISO-8601 so a small <time> formatter can
     # rewrite it to 12hr local on the client. Server-side fallback is also
     # 12hr-ish so it's readable even if JS doesn't run.
-    started_iso = datetime.fromtimestamp(m["started_at"]).isoformat() if m["started_at"] else ""
+    started_iso = datetime.fromtimestamp(m["started_at"]).astimezone().isoformat() if m["started_at"] else ""
     started_fallback = datetime.fromtimestamp(m["started_at"]).strftime("%b %d, %Y") if m["started_at"] else "—"
     duration = extras["duration_seconds"] if extras else 0
     mode = "Online" if m["is_online"] else "Offline"
@@ -2908,11 +2930,17 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
         # aggregator/Discord derivation so every surface shows the same length.
         regulation_played = (round(max(reg_clocks) / 60) * 60) if reg_clocks else 0
         overtime_played = max(ot_clocks) if ot_clocks else 0
+        # Clock stopped well above 0 without overtime (a forfeit then jumps to 0):
+        # forfeited or left early.
+        clock_left = min((v for v in reg_clocks if v > 0), default=0)
+        ended_early = not overtime_played and clock_left > EARLY_END
+        if ended_early:
+            regulation_played = max(0, regulation_played - clock_left)
         game_duration = regulation_played + overtime_played
         is_overtime_match = overtime_played > 0
     else:
         game_duration = duration  # fallback if we never captured clock ticks
-        is_overtime_match = False
+        is_overtime_match = ended_early = False
     g_mm, g_ss = int(game_duration // 60), int(game_duration % 60)
 
     # Per-player touch counts for the mini-heatmap thumbnails + the BPM /
@@ -3162,7 +3190,7 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
         # BPM only when we have boost data.
         bpm_tile = ""
         if cov >= 0.70 and ticks >= 200 and duration > 0:
-            bpm = (p["boost_used"] or 0) / (duration / 60.0)
+            bpm = (p["boost_used"] or 0) / (ticks / 1800)
             bpm_tile = f'<li><b>{bpm:.0f}</b> <span>BPM</span></li>'
 
         # Mini touch-spot map (only rendered when this player has touches).
@@ -3274,7 +3302,7 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
 
     # Match-context tag, from the real game clock (not a wall-clock guess):
     # any overtime clock ticks => Overtime; a very short match => Forfeit.
-    if game_duration < 180:
+    if ended_early or game_duration < 180:
         match_context = "Forfeit"
         match_context_class = "ff"
     elif is_overtime_match:
@@ -3356,7 +3384,7 @@ def _match_detail_html(store, match_id: str, viewer_pid: str | None, viewer_name
                     + (p["ticks_on_wall"] or 0)) if p["ticks_in_air"] else ticks) or 1
             d.update(
                 boost_used=p["boost_used"] or 0,
-                bpm=((p["boost_used"] or 0) / (duration / 60.0)) if duration > 0 else 0,
+                bpm=(p["boost_used"] or 0) / (ticks / 1800) if ticks else 0,
                 zero=((p["ticks_zero_boost"] or 0) / ticks * 100
                       if m["parser_version"] >= EMPTY_TANK_VERSION else None),
                 full=(p["ticks_full_boost"] or 0) / ticks * 100,
@@ -5571,7 +5599,7 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
     By default each player is scoped to their most recent `last_n` games (20) so
     a high-volume player's lifetime totals don't dominate the comparison; set
     last_n falsy to compare full history (then the time window applies)."""
-    from .analytics import _lifetime_row
+    from .analytics import _lifetime_row, filtered_store
 
     bot_filter = "" if include_bots else "WHERE COALESCE(max_bot, 0) = 0"
     with store._conn() as con:
@@ -5583,38 +5611,30 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
         all_players = sorted([dict(r) for r in all_players if include_bots or not r["max_bot"]],
                              key=lambda r: -r["n"])
 
-        def _scope(slot_name: str) -> set | None:
-            """The player's most-recent `last_n` match ids (equal-sample window).
-            None means 'no games window' (use full history / time filter)."""
-            if not slot_name or not last_n or last_n <= 0:
-                return None
-            return {r["match_id"] for r in con.execute(
-                """SELECT mps.match_id FROM match_player_stats mps
-                   JOIN matches m ON m.id = mps.match_id
-                   WHERE mps.name = ? ORDER BY m.started_at DESC LIMIT ?""",
-                (slot_name, last_n))}
-        scopes = [_scope(s) for s in slots]
-
-        rows = []
-        derived_rows: list[dict] = []
-        for i, slot_name in enumerate(slots):
-            row = _lifetime_row(con, None, slot_name,
-                                mode_filter=mode_filter,
-                                window_days=window_days,
-                                match_ids=scopes[i]) if slot_name else {}
-            rows.append(row)
-            derived_rows.append(_lifetime_derived(store, slot_name, scopes[i]) if slot_name else _empty_derived() | {"goal_participation_num": 0, "goal_participation_den": 0})
+    # Each player's own games after every filter, newest `last_n` of them.
+    scopes = [filtered_store(store, None, s, mode_filter=mode_filter, window_days=window_days,
+                             include_bots=include_bots, last_n=last_n) if s else None
+              for s in slots]
+    rows = []
+    derived_rows: list[dict] = []
+    for i, slot_name in enumerate(slots):
+        row = {}
+        if slot_name:
+            with scopes[i]._conn() as con:
+                row = _lifetime_row(con, None, slot_name)
+        rows.append(row)
+        derived_rows.append(_lifetime_derived(scopes[i], slot_name) if slot_name else _empty_derived() | {"goal_participation_num": 0, "goal_participation_den": 0})
 
     # Lifetime touch data (heatmap + position thirds) is computed outside the
     # connection block since the helper manages its own connection.
     touch_data = [
-        _lifetime_touch_data(store, slot_name, scopes[i]) if slot_name else None
+        _lifetime_touch_data(scopes[i], slot_name) if slot_name else None
         for i, slot_name in enumerate(slots)
     ]
     # Field maps (touches, goals, shots, passes, assists, saves), scoped to the
     # same last-N window as the table.
     map_data = [
-        _lifetime_maps(store, slot_name, scopes[i]) if slot_name else None
+        _lifetime_maps(scopes[i], slot_name) if slot_name else None
         for i, slot_name in enumerate(slots)
     ]
 
@@ -6150,14 +6170,7 @@ def _opponents_page_html(store, self_primary_id, self_name, *,
     mode_clause = ""
     mode_args: list = []
     if mode_filter is not None:
-        mode_clause = """ AND (
-            SELECT MAX(c) FROM (
-                SELECT team_num, COUNT(*) AS c
-                FROM match_player_stats
-                WHERE match_id = m.id
-                GROUP BY team_num
-            )
-        ) = ?"""
+        mode_clause = f" AND {TEAM_SIZE_SQL} = ?"
         mode_args = [mode_filter]
     # Opponent-platform filter: matches where the opposing team (relative to me)
     # fielded a player on this platform. Each of the 3 queries below has me + m
@@ -6253,7 +6266,7 @@ def _opponents_page_html(store, self_primary_id, self_name, *,
             wins = r["wins"] or 0
             losses = (r["matches"] or 0) - wins
             wr = (wins / r["matches"] * 100) if r["matches"] else 0.0
-            last_iso = datetime.fromtimestamp(r["last_played"]).isoformat()
+            last_iso = datetime.fromtimestamp(r["last_played"]).astimezone().isoformat()
             last_fallback = datetime.fromtimestamp(r["last_played"]).strftime("%b %d")
             opp_name = r["opp_name"] or "?"
             bot_chip = ' <span class="chip bot">BOT</span>' if r["opp_bot"] else ""
@@ -6323,7 +6336,7 @@ def _opponents_page_html(store, self_primary_id, self_name, *,
             )
             if len(roster) > 6:
                 roster_chips += f' <span class="dim">+{len(roster)-6} more</span>'
-            last_iso = datetime.fromtimestamp(r["last_played"]).isoformat()
+            last_iso = datetime.fromtimestamp(r["last_played"]).astimezone().isoformat()
             last_fallback = datetime.fromtimestamp(r["last_played"]).strftime("%b %d")
             team_cells.append(f"""
               <tr class="row click" onclick="window.location='/club/{quote(r['opp_team'], safe='')}'">
@@ -6421,13 +6434,10 @@ def _club_detail_html(store, club_name: str,
             "NOT EXISTS (SELECT 1 FROM match_player_stats x WHERE x.match_id = m.id AND x.is_bot = 1)"
         )
     if mode_filter is not None:
-        extra.append(f"""(SELECT MAX(c) FROM (
-            SELECT team_num, COUNT(*) AS c FROM match_player_stats
-            WHERE match_id = m.id GROUP BY team_num
-        )) = {int(mode_filter)}""")
+        extra.append(f"""{TEAM_SIZE_SQL} = {int(mode_filter)}""")
     if window_days and window_days > 0:
         import time as _time
-        extra.append(f"m.started_at >= {_time.time() - window_days * 86400}")
+        extra.append(f"m.started_at >= {window_start(window_days)}")
     extra_sql = " AND " + " AND ".join(extra) if extra else ""
 
     with store._conn() as con:
@@ -6517,7 +6527,7 @@ def _club_detail_html(store, club_name: str,
     match_rows = []
     for r in rows:
         won = r["my_team"] == r["winner_team_num"]
-        ts_iso = datetime.fromtimestamp(r["started_at"]).isoformat()
+        ts_iso = datetime.fromtimestamp(r["started_at"]).astimezone().isoformat()
         ts_fall = datetime.fromtimestamp(r["started_at"]).strftime("%b %d, %Y")
         my_score = r["team0_score"] if r["my_team"] == 0 else r["team1_score"]
         their_score = r["team1_score"] if r["my_team"] == 0 else r["team0_score"]
@@ -6641,15 +6651,12 @@ def _clan_page_html(store, members: list[str], *, self_name: str | None = None,
     mode_clause = ""
     if mode_filter is not None:
         mode_clause = f"""
-            AND (SELECT MAX(c) FROM (
-                SELECT team_num, COUNT(*) AS c FROM match_player_stats
-                WHERE match_id = m.id GROUP BY team_num
-            )) = {int(mode_filter)}
+            AND {TEAM_SIZE_SQL} = {int(mode_filter)}
         """
     window_clause = ""
     if window_days and window_days > 0:
         import time as _time
-        cutoff = _time.time() - window_days * 86400
+        cutoff = window_start(window_days)
         window_clause = f" AND m.started_at >= {cutoff}"
     with store._conn() as con:
         rows = con.execute(f"""
@@ -6854,7 +6861,7 @@ def _clan_page_html(store, members: list[str], *, self_name: str | None = None,
     mvps_lookup = _match_mvp_lookup(store, [cm["id"] for cm in clan_matches[:20]])
     match_rows = []
     for cm in clan_matches[:20]:
-        ts_iso = datetime.fromtimestamp(cm["started_at"]).isoformat()
+        ts_iso = datetime.fromtimestamp(cm["started_at"]).astimezone().isoformat()
         ts_fallback = datetime.fromtimestamp(cm["started_at"]).strftime("%b %d, %Y")
         arena = _arena_nice(cm["arena"] or "")
         won = cm["won"]
@@ -6904,7 +6911,7 @@ def _clan_page_html(store, members: list[str], *, self_name: str | None = None,
         diff = (r["our_goals"] or 0) - (r["their_goals"] or 0)
         diff_cls = "good" if diff > 0 else ("bad" if diff < 0 else "dim")
         diff_lbl = f"+{diff}" if diff > 0 else str(diff)
-        last_iso = datetime.fromtimestamp(r["last"]).isoformat() if r["last"] else ""
+        last_iso = datetime.fromtimestamp(r["last"]).astimezone().isoformat() if r["last"] else ""
         last_lbl = datetime.fromtimestamp(r["last"]).strftime("%b %d") if r["last"] else "—"
         from urllib.parse import quote as _q
         rivals_cells.append(f"""
@@ -7203,7 +7210,9 @@ _SIDEBAR_FILTER_JS = """<script>
   if (clr) clr.addEventListener('click', function(ev) {
     ev.preventDefault();
     KEYS.forEach(function(k) { setStored(k, null); });
-    location.href = location.pathname;
+    var keep = new URLSearchParams(location.search);
+    KEYS.forEach(function(k) { keep.delete(k); });
+    location.href = location.pathname + (keep.toString() ? '?' + keep : '');
   });
 
   // Carry the active filters onto the main nav links so moving page-to-page
@@ -7281,7 +7290,7 @@ def _is_admin(request: Request) -> bool:
     import hmac
     pw = _admin_password()
     got = request.cookies.get(_ADMIN_COOKIE) or ""
-    return bool(pw and got) and hmac.compare_digest(got, _admin_token(pw))
+    return bool(pw and got) and hmac.compare_digest(got.encode("utf-8", "replace"), _admin_token(pw).encode())
 
 
 def _admin_page_html(*, authed: bool, since: float | None = None,

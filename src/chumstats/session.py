@@ -131,6 +131,11 @@ class BallTouch:
     post_speed: float
 
 
+# A regulation clock last seen above this many seconds (not counting the 0 a
+# forfeit jumps to) means the match stopped early.
+EARLY_END = 5
+
+
 @dataclass
 class MatchSummary:
     match_id: str  # MatchGuid if non-empty, else a synthesized uuid
@@ -154,6 +159,7 @@ class MatchSummary:
     regulation_seconds: float = 0.0   # nominal in-game-clock length (no OT)
     overtime_seconds: float = 0.0     # OT elapsed on the game clock (0 if none)
     is_overtime: bool = False
+    clock_left: float = 0.0           # game clock when it stopped short (forfeit, left early)
     goal_events: list[dict] = field(default_factory=list)  # deduped goal records
     statfeed: dict[str, dict[str, int]] = field(default_factory=dict)  # pid -> {event: n}
     # None = freshly aggregated (current AGGREGATOR_VERSION). Set when a summary
@@ -243,6 +249,7 @@ class MatchAggregator:
         # Game-clock tracking (from ClockUpdatedSeconds) for true match length.
         self._reg_max_seconds: float = 0.0
         self._ot_max_seconds: float = 0.0
+        self._reg_min_seconds: float | None = None
         self._has_overtime: bool = False
         self._mvp_ids: set[str] = set()  # primary_ids of MVP recipients
         # primary_id -> {statfeed event name: count} (epic saves, demos, ...).
@@ -367,6 +374,9 @@ class MatchAggregator:
                     self._ot_max_seconds = max(self._ot_max_seconds, float(ts))
                 else:
                     self._reg_max_seconds = max(self._reg_max_seconds, float(ts))
+                    if ts > 0:  # a forfeit jumps straight to 0
+                        self._reg_min_seconds = min(float(ts), self._reg_min_seconds
+                                                    if self._reg_min_seconds is not None else float(ts))
 
         elif event_name == "GoalScored" and isinstance(parsed, GoalScored):
             # The Stats API emits exactly one GoalScored per goal (with the real
@@ -555,9 +565,11 @@ class MatchAggregator:
         return not g.is_overtime and g.time_seconds > 0 and not g.has_winner
 
     def _my_team(self) -> int | None:
-        """The recording player's team: the feed gives Boost only for it."""
+        """The recording player's team: the feed gives Boost and Speed only for it."""
         for p in self.last_update.players:
-            if self._player_key(p.primary_id, p.name) in self._last_boost:
+            line = self._lines.get(self._player_key(p.primary_id, p.name))
+            if (self._player_key(p.primary_id, p.name) in self._last_boost
+                    or (line and line.speed_sum > 0)):
                 return p.team_num
         return None
 
@@ -672,6 +684,8 @@ class MatchAggregator:
             regulation_seconds=regulation,
             overtime_seconds=self._ot_max_seconds,
             is_overtime=self._has_overtime,
+            clock_left=(self._reg_min_seconds if not self._has_overtime
+                        and (self._reg_min_seconds or 0) > EARLY_END else 0.0),
             goal_events=list(self._goals),
             statfeed={pid: dict(d) for pid, d in self._statfeed.items()},
             playlist_id=update.game.playlist_id,
@@ -717,6 +731,13 @@ class SessionTracker:
         self.match_log: list[MatchSummary] = []
 
     def add(self, summary: MatchSummary) -> None:
+        if any(m.match_id == summary.match_id for m in self.match_log):
+            # Left and rejoined: the real result replaces the one inferred when
+            # he left, so the game counts once.
+            log = [m for m in self.match_log if m.match_id != summary.match_id]
+            self.match_log, self.totals = [], SessionTotals()
+            for m in log:
+                self.add(m)
         self.match_log.append(summary)
         me = summary.me(self.self_primary_id, self.self_name)
         if not me:
@@ -741,6 +762,11 @@ class SessionTracker:
 
 
 # --- convenience runner over an iterable of (event_name, parsed) -----------
+
+# Events that show a match is on when MatchCreated was missed.
+ADOPT_EVENTS = ("MatchInitialized", "UpdateState", "RoundStarted", "CountdownBegin",
+                "GoalScored", "BallHit", "ClockUpdatedSeconds")
+
 
 def run_aggregation(events: Iterable[tuple],
                     force: bool = False) -> list[MatchSummary]:
@@ -793,7 +819,16 @@ def run_aggregation(events: Iterable[tuple],
             agg = MatchAggregator()
 
         if agg is None:
-            continue
+            # Recording joined this match late (MatchCreated missed): take it
+            # from here, the way the live ingest does.
+            guid = raw.get("MatchGuid") if isinstance(raw, dict) else None
+            if (not guid or guid in by_id or event_name not in ADOPT_EVENTS
+                    or (raw.get("Game") or {}).get("bReplay")):
+                continue
+            agg = MatchAggregator()
+            agg.match_guid = guid
+            if received_at is not None:
+                agg.started_at = received_at
 
         agg.handle(event_name, parsed, raw=raw, received_at=received_at)
 

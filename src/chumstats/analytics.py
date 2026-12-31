@@ -337,6 +337,56 @@ class Dashboard:
         )
 
 
+# Players a side, for `matches m`. The playlist says it when the game sent one;
+# otherwise count the roster. A team that lost a player and got a substitute
+# lists both, so an impossible size falls back to the other team's.
+TEAM_SIZE_SQL = """(CASE WHEN m.playlist_id IN (1, 10) THEN 1
+    WHEN m.playlist_id IN (2, 11) THEN 2 WHEN m.playlist_id IN (3, 13) THEN 3
+    ELSE (SELECT CASE WHEN MAX(c) > 4 THEN MIN(c) ELSE MAX(c) END FROM (
+        SELECT COUNT(*) AS c FROM match_player_stats
+        WHERE match_id = m.id GROUP BY team_num)) END)"""
+
+
+def window_start(days: int) -> float:
+    """Start of a date filter: today = since midnight, else that many days back."""
+    import time as _time
+    now = _time.time()
+    if days == 1:
+        n = _time.localtime(now)
+        return _time.mktime((n.tm_year, n.tm_mon, n.tm_mday, 0, 0, 0, 0, 0, -1))
+    return now - days * 86400
+
+
+def filtered_store(store, primary_id: str | None, name: str | None, *,
+                   mode_filter: int | None = None, platform_filter: str | None = None,
+                   window_days: int | None = None, include_bots: bool = False,
+                   last_n: int | None = None):
+    """The store cut down to one player's matches that pass the filters, so every
+    block on a page counts the same games."""
+    where, args = ("p.primary_id = ?", [primary_id]) if primary_id else ("p.name = ?", [name])
+    if not include_bots:
+        where += (" AND NOT EXISTS (SELECT 1 FROM match_player_stats x"
+                  " WHERE x.match_id = m.id AND x.is_bot = 1)")
+    if mode_filter is not None:
+        where += f" AND {TEAM_SIZE_SQL} = ?"
+        args.append(int(mode_filter))
+    if platform_filter:
+        where += (" AND EXISTS (SELECT 1 FROM match_player_stats o WHERE o.match_id = m.id"
+                  " AND o.team_num != p.team_num AND o.platform = ?)")
+        args.append(platform_filter)
+    if window_days and window_days > 0:
+        where += " AND m.started_at >= ?"
+        args.append(window_start(window_days))
+    where += valid_match_sql(col="p.match_id")
+    sql = ("SELECT p.match_id FROM match_player_stats p JOIN matches m ON m.id = p.match_id"
+           f" WHERE {where} GROUP BY p.match_id ORDER BY m.started_at DESC")
+    if last_n and last_n > 0:
+        sql += " LIMIT ?"
+        args.append(min(int(last_n), 1_000_000))
+    with store._conn() as con:
+        return store.narrowed(r[0] for r in con.execute(sql, args))
+
+
 def valid_match_sql(lead: str = " AND ", col: str = "match_id") -> str:
     """Predicate that drops physically-impossible (corrupt) matches from
     aggregates: any match where a player's goals exceed their team's score —
@@ -377,13 +427,7 @@ def build_dashboard(store, *, primary_id: str | None = None,
     # Mode filter: count team rosters and require team_size matches
     mode_filter_sql = ""
     if mode_filter is not None:
-        mode_filter_sql = """
-            AND (SELECT MAX(c) FROM (
-                SELECT team_num, COUNT(*) AS c
-                FROM match_player_stats
-                WHERE match_id = m.id
-                GROUP BY team_num
-            )) = """ + str(int(mode_filter))
+        mode_filter_sql = f" AND {TEAM_SIZE_SQL} = {int(mode_filter)}"
     # Platform filter targets the OPPONENT team (matches where the other
     # team had a player on that platform). Filtering by the user's own
     # platform isn't useful since they're always on the same one.
@@ -402,7 +446,7 @@ def build_dashboard(store, *, primary_id: str | None = None,
     window_sql = ""
     if window_days and window_days > 0:
         import time as _time
-        cutoff = _time.time() - window_days * 86400
+        cutoff = window_start(window_days)
         window_sql = f" AND m.started_at >= {cutoff}"
     # Concatenate all filters
     bot_filter = bot_filter + mode_filter_sql + platform_sql + window_sql + valid_match_sql()
@@ -691,10 +735,7 @@ def _lifetime_row(con, primary_id: str | None, name: str | None,
     extras = ""
     if mode_filter is not None:
         extras += f"""
-            AND (SELECT MAX(c) FROM (
-                SELECT team_num, COUNT(*) AS c FROM match_player_stats
-                WHERE match_id = m.id GROUP BY team_num
-            )) = {int(mode_filter)}
+            AND {TEAM_SIZE_SQL} = {int(mode_filter)}
         """
     if match_ids is not None:
         # Empty scope -> player has no matches in the chosen window.
@@ -704,7 +745,7 @@ def _lifetime_row(con, primary_id: str | None, name: str | None,
         params.extend(match_ids)
     elif window_days and window_days > 0:
         import time as _time
-        cutoff = _time.time() - window_days * 86400
+        cutoff = window_start(window_days)
         extras += f" AND m.started_at >= {cutoff}"
     extras += valid_match_sql()
     row = con.execute(f"""

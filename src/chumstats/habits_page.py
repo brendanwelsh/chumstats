@@ -234,7 +234,7 @@ def body(rows: list[dict], by: str = "score") -> str:
 
     lines = []
     for r in games[:10]:
-        t = datetime.fromtimestamp(r["started_at"])
+        t = datetime.fromtimestamp(r["started_at"]).astimezone()
         mine, theirs = r["team0_score"], r["team1_score"]
         if r["team_num"] == 1:
             mine, theirs = theirs, mine
