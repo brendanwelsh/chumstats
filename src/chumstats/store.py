@@ -155,8 +155,8 @@ class Store:
             self._apply_player_aliases(c)
             if repair:
                 self.apply_raw_name_aliases(c)
+                self.derive_missing_mvps(c)
             self.backfill_air_ticks(c)
-            self.derive_missing_mvps(c)
 
     @staticmethod
     def derive_missing_mvps(c, match_id: str | None = None) -> int:
