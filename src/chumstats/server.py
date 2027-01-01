@@ -7469,7 +7469,7 @@ def _download_page_html(*, ready: bool, wrong: bool) -> str:
           <h1>Download the Chumstats client</h1>
           <p class="caption">The client download isn't set up on this server yet &mdash;
           ask the person who runs it to enable it.</p>
-        """, active="download")
+        """, active="download", with_sidebar=False)
     warn = ('<p style="color:var(--bad);font-weight:600;margin:6px 0 0">'
             'Wrong password &mdash; try again.</p>' if wrong else "")
     body = f"""
@@ -10251,7 +10251,7 @@ table.history th .rl-icon,
   .cmp-stack-table tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 10px 0; border-bottom: 1px solid var(--border); }
   .cmp-stack-table tbody tr:last-child { border-bottom: 0; }
   .cmp-stack-table tbody tr:has(> :nth-child(5):last-child) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .compare-table.cmp-stack-table .cmp-stack-name { grid-column: 1 / -1; position: static; border: 0; padding: 4px 8px; }
+  .compare-table.cmp-stack-table .cmp-stack-name { grid-column: 1 / -1; position: static; border: 0; padding: 4px 6px; }
   .compare-table.cmp-stack-table td.compare-val { display: flex; flex-direction: column; justify-content: flex-end; text-align: left; white-space: normal; border: 0; padding: 6px 8px; }
   .cmp-stack-table td[data-label]::before { content: attr(data-label); font: 500 11px/1.3 "Inter", ui-sans-serif, sans-serif; color: var(--text-dim); margin-bottom: 2px; }
 }
