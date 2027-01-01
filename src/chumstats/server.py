@@ -409,7 +409,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         return RedirectResponse(url="/")
 
     @_gated_get("/player/{name:path}")
-    async def player_page(name: str, include_bots: int = 0,
+    def player_page(name: str, include_bots: int = 0,
                           mode: int | None = None,
                           platform: str | None = None,
                           window: str | None = None,
@@ -474,7 +474,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
                                             include_bots=bool(include_bots)))
 
     @_gated_get("/players")
-    async def players_page(include_bots: int = 0, mode: int | None = None,
+    def players_page(include_bots: int = 0, mode: int | None = None,
                             platform: str | None = None,
                             window: str | None = None,
                             sort: str = "frequency",
@@ -494,7 +494,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         ))
 
     @_gated_get("/history")
-    async def history_page(include_bots: int = 0, mode: int | None = None,
+    def history_page(include_bots: int = 0, mode: int | None = None,
                             window: str | None = None, platform: str | None = None,
                             pid: str | None = None, name: str | None = None,
                             sort: str = "recent"):
@@ -524,7 +524,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         ))
 
     @_gated_get("/m/{short_id}")
-    async def match_page_short(short_id: str):
+    def match_page_short(short_id: str):
         """Short match link. An 8-character prefix finds the match; a full id works too."""
         if store is None:
             return HTMLResponse("<p>No DB configured</p>")
@@ -532,7 +532,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         return _match_response(match_id)
 
     @_gated_get("/match/{match_id}")
-    async def match_page(match_id: str):
+    def match_page(match_id: str):
         """Old long link: keeps working and moves on to the short one."""
         from fastapi.responses import RedirectResponse
         if store is None:
@@ -688,7 +688,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         return RedirectResponse(url="/players")
 
     @_gated_get("/compare")
-    async def compare_page(
+    def compare_page(
         names: list[str] = Query(default_factory=list),
         include_bots: int = 0,
         mode: int | None = None,
@@ -728,7 +728,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         return HTMLResponse(_live_page_html(self_name=self_name, friend_mode=friend_mode))
 
     @_gated_get("/clan")
-    async def clan_page(
+    def clan_page(
         names: list[str] = Query(default_factory=list),
         include_bots: int = 0,
         mode: int | None = None,
@@ -765,7 +765,7 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         ))
 
     @_gated_get("/club/{club_name:path}")
-    async def club_detail(club_name: str, include_bots: int = 0,
+    def club_detail(club_name: str, include_bots: int = 0,
                            mode: int | None = None, window: str | None = None):
         if store is None:
             return HTMLResponse("<p>No DB configured</p>")
@@ -1746,24 +1746,53 @@ def _lifetime_touch_data(store, name: str | None, match_ids: set | None = None) 
 _PLAYBACK_CACHE: dict[tuple, dict] = {}
 
 
+_PLAYBACK_INDEX: dict[str, tuple] = {}
+
+
+def _db_version(path) -> tuple:
+    """Changes whenever anything was written to the database. An empty -wal file
+    only means someone is reading, so it counts as none."""
+    out = []
+    for f in (str(path), f"{path}-wal"):
+        try:
+            st = os.stat(f)
+            out.append((st.st_mtime_ns, st.st_size) if st.st_size else None)
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
+def _playback_index(store) -> dict:
+    """{match id: (started_at, team names, last raw id, duration)} for every match,
+    read once per database change. A career page asks for hundreds of matches
+    several times over; one connection per ask took most of its time."""
+    path = str(store.db_path)
+    version = _db_version(path)   # before the read, so a write during it is not missed
+    hit = _PLAYBACK_INDEX.get(path)
+    if hit and hit[0] == version:
+        return hit[1]
+    # Callers list the matches from the scoped tables; rows by id need no scope.
+    with store._conn(scoped=False) as con:
+        rows = con.execute(
+            "SELECT m.id, m.started_at, m.team0_name, m.team1_name, "
+            "(SELECT MAX(r.id) FROM raw_events r WHERE r.match_id = m.id), x.duration_seconds "
+            "FROM matches m LEFT JOIN match_extras x ON x.match_id = m.id").fetchall()
+    index = {r[0]: tuple(r[1:]) for r in rows}
+    _PLAYBACK_INDEX[path] = (version, index)
+    return index
+
+
 def _cached_playback(store, match_id: str) -> dict | None:
     """_build_playback_data for one match, cached on (db, match, last raw id) so
     lifetime maps don't re-parse unchanged matches on every page view."""
-    # Callers list the matches from the scoped tables; one row by id needs no scope.
-    with store._conn(scoped=False) as con:
-        m = con.execute("SELECT started_at, team0_name, team1_name FROM matches WHERE id = ?",
-                        (match_id,)).fetchone()
-        if not m:
-            return None
-        last_id = con.execute("SELECT MAX(id) FROM raw_events WHERE match_id = ?",
-                              (match_id,)).fetchone()[0]
-        ex = con.execute("SELECT duration_seconds FROM match_extras WHERE match_id = ?",
-                         (match_id,)).fetchone()
+    m = _playback_index(store).get(match_id)
+    if not m:
+        return None
+    started_at, team0, team1, last_id, duration = m
     key = (getattr(store, "db_path", ""), match_id, last_id)
     pb = _PLAYBACK_CACHE.get(key)
     if pb is None:
-        pb = _build_playback_data(store, match_id, m["started_at"], m["team0_name"],
-                                  m["team1_name"], ex["duration_seconds"] if ex else 0)
+        pb = _build_playback_data(store, match_id, started_at, team0, team1, duration or 0)
         if len(_PLAYBACK_CACHE) > 2000:
             _PLAYBACK_CACHE.clear()
         _PLAYBACK_CACHE[key] = pb
