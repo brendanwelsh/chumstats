@@ -2194,7 +2194,7 @@ def _radar_block_for_player(store, primary_id: str | None, name: str | None,
     return (
         f'<section class="card skill-card">'
         f'<div class="section-title"><span>Per-match averages vs the field</span>'
-        f'<span class="dim">over {row["n"]} match{"es" if row["n"] != 1 else ""} &middot; bar = vs the best regular, '
+        f'<span class="dim" style="text-transform:none;letter-spacing:0">over {row["n"]} match{"es" if row["n"] != 1 else ""} &middot; bar = vs the best regular, '
         f'tick = field average</span></div>'
         f'{rows_html}'
         f'</section>'
@@ -2381,7 +2381,7 @@ def _match_history_html(store, primary_id: str | None, name: str | None, *,
         body_rows.append(f"""
           <tr class="match-row {'win' if won else 'loss'}" onclick="window.location='{match_path(r['id'])}'">
             <td><span class="badge {'win' if won else 'loss'}">{'W' if won else 'L'}</span></td>
-            <td class="dim"><time datetime="{ts_iso}">{ts_fallback}</time></td>
+            <td class="dim tnum"><time datetime="{ts_iso}">{ts_fallback}</time></td>
             <td class="score-cell">
               <span class="score-team team-blue" title="{html.escape(r["team0_name"])}">{html.escape(r["team0_name"])}</span>
               <b class="tnum">{r["team0_score"]}</b>
@@ -2389,13 +2389,13 @@ def _match_history_html(store, primary_id: str | None, name: str | None, *,
               <b class="tnum">{r["team1_score"]}</b>
               <span class="score-team team-orng" title="{html.escape(r["team1_name"])}">{html.escape(r["team1_name"])}</span>
             </td>
-            <td class="dim">{arena}{(' &middot; ' + mode_html) if mode_html else ''}</td>
-            <td class="num"><b>{r["goals"]}</b></td>
-            <td class="num"><b>{r["assists"]}</b></td>
-            <td class="num"><b>{r["saves"]}</b></td>
-            <td class="num"><b>{r["shots"]}</b></td>
-            <td class="num"><b>{r["demos"]}</b></td>
-            <td>{mvp_html}</td>
+            <td class="dim arena-cell">{arena}{(' &middot; ' + mode_html) if mode_html else ''}</td>
+            <td data-label="goals" class="num"><b>{r["goals"]}</b></td>
+            <td data-label="assists" class="num"><b>{r["assists"]}</b></td>
+            <td data-label="saves" class="num"><b>{r["saves"]}</b></td>
+            <td data-label="shots" class="num"><b>{r["shots"]}</b></td>
+            <td data-label="demos" class="num"><b>{r["demos"]}</b></td>
+            <td class="m-mvp">{mvp_html}</td>
           </tr>
         """)
 
@@ -2696,7 +2696,7 @@ def _all_matches_html(store, *, include_bots=True, mode_filter=None,
             f'<span class="vs-sep">vs</span><span class="{c1}">{r["team1_score"]}</span>'
             f'<span class="vs-team orng">Orange</span></div></td>'
             f'<td class="dim arena-cell">{html.escape(_arena_nice(r["arena"] or ""))}</td>'
-            f'<td class="dim">{mode_lbl}</td><td>{mvp}</td></tr>')
+            f'<td class="dim m-mode">{mode_lbl}</td><td class="m-mvp">{mvp}</td></tr>')
     total = len(rows)
     parts = []
     if mode_filter: parts.append(f"{mode_filter}v{mode_filter}")
@@ -2704,7 +2704,7 @@ def _all_matches_html(store, *, include_bots=True, mode_filter=None,
     if platform_filter: parts.append(f"vs {html.escape(platform_filter)}")
     fsum = (" · " + ", ".join(p for p in parts if p)) if any(parts) else ""
     table = (f'<div class="tscroll"><table class="history"><thead><tr><th style="width:96px">When</th>'
-             f'<th>Score</th><th>Arena</th><th>Mode</th>'
+             f'<th class="score-head">Score</th><th>Arena</th><th>Mode</th>'
              f'<th>{_stat_icon_html("MVP")}MVP</th></tr></thead>'
              f'<tbody>{"".join(body_rows)}</tbody></table></div>'
              if body_rows else '<div class="empty">No matches for this filter.</div>')
@@ -2791,11 +2791,11 @@ def _history_page_html(store, primary_id, name, *,
               {('<div class="row-chips">' + chips + '</div>') if chips else ''}
             </td>
             <td class="dim arena-cell">{html.escape(_arena_nice(r['arena'] or ''))}</td>
-            <td class="num tnum"><b>{r['goals']}</b></td>
-            <td class="num tnum"><b>{r['assists']}</b></td>
-            <td class="num tnum"><b>{r['saves']}</b></td>
-            <td class="num tnum"><b>{r['shots']}</b></td>
-            <td>{mvp_html}</td>
+            <td data-label="goals" class="num tnum"><b>{r['goals']}</b></td>
+            <td data-label="assists" class="num tnum"><b>{r['assists']}</b></td>
+            <td data-label="saves" class="num tnum"><b>{r['saves']}</b></td>
+            <td data-label="shots" class="num tnum"><b>{r['shots']}</b></td>
+            <td class="m-mvp">{mvp_html}</td>
           </tr>
         """)
 
@@ -2804,7 +2804,7 @@ def _history_page_html(store, primary_id, name, *,
         <thead><tr>
           <th style="width:40px"></th>
           <th style="width:110px">When</th>
-          <th>Score</th>
+          <th class="score-head">Score</th>
           <th>Arena</th>
           <th class="num">{_stat_icon_html("Goals")}Goals</th>
           <th class="num">{_stat_icon_html("Assists")}Assists</th>
@@ -4186,7 +4186,9 @@ def _match_events_html(playback: dict) -> str:
     # Uploaded matches collapse every event timestamp to one value, so a per-event
     # M:SS would just repeat (e.g. "8:29" on every row). Detect that and show a
     # play ordinal (#1, #2, …) instead — honest, since the list is already ordered.
-    has_timing = len({round(ev.get("t", 0), 1) for ev in events}) > 2
+    # (No clock rows: only the tiny per-event steps are left, all under a second.)
+    has_timing = (len({round(ev.get("t", 0), 1) for ev in events}) > 2
+                  and max(ev.get("t", 0) for ev in events) >= 1)
     rows = []
     b = o = 0  # running score, blue-orange
     for i, ev in enumerate(events):
@@ -4205,7 +4207,7 @@ def _match_events_html(playback: dict) -> str:
                 o += 1
             meta = []
             if ev.get("speed"):
-                meta.append(f"{ev['speed']:.0f} km/h")
+                meta.append(f"{ev['speed']:.0f}&nbsp;km/h")
             if ev.get("assister"):
                 meta.append(f"assist: <b>{html.escape(ev['assister'])}</b>")
             meta_html = (" <span class='pb-event-meta'>" + " &middot; ".join(meta)
@@ -4316,19 +4318,19 @@ _LIVE_JS = r"""
       return ''
         + '<tr>'
         +   '<td class="player-cell">' + nameHtml + you + bot + sup + '</td>'
-        +   '<td class="num tnum"><b>' + (p.score || 0) + '</b></td>'
-        +   '<td class="num tnum">' + (p.goals || 0) + '</td>'
-        +   '<td class="num tnum">' + (p.assists || 0) + '</td>'
-        +   '<td class="num tnum">' + (p.saves || 0) + '</td>'
-        +   '<td class="num tnum">' + (p.shots || 0) + '</td>'
-        +   '<td class="num tnum">' + (p.demos || 0) + '</td>'
-        +   '<td class="num tnum">' + (p.touches || 0) + '</td>'
-        +   '<td class="live-boost-cell">'
+        +   '<td class="num tnum" data-label="Score"><b>' + (p.score || 0) + '</b></td>'
+        +   '<td class="num tnum" data-label="Goals">' + (p.goals || 0) + '</td>'
+        +   '<td class="num tnum" data-label="Assists">' + (p.assists || 0) + '</td>'
+        +   '<td class="num tnum" data-label="Saves">' + (p.saves || 0) + '</td>'
+        +   '<td class="num tnum" data-label="Shots">' + (p.shots || 0) + '</td>'
+        +   '<td class="num tnum" data-label="Demos">' + (p.demos || 0) + '</td>'
+        +   '<td class="num tnum" data-label="Touches">' + (p.touches || 0) + '</td>'
+        +   '<td class="live-boost-cell" data-label="Boost">'
         +     '<div class="live-boost-bar"><div class="live-boost-fill" style="width:' + boostBarWidth + '%"></div></div>'
         +     '<span class="tnum">' + boostPct + '</span>'
         +   '</td>'
-        +   '<td class="num tnum dim">' + speed + '</td>'
-        +   '<td class="dim live-pos-cell">' + posTag + '</td>'
+        +   '<td class="num tnum dim" data-label="Speed">' + speed + '</td>'
+        +   '<td class="dim live-pos-cell" data-label="Position">' + posTag + '</td>'
         + '</tr>';
     }).join('');
     return ''
@@ -4356,15 +4358,15 @@ _LIVE_JS = r"""
       +     '</tr></thead>'
       +     '<tbody>' + rows
       +       '<tr class="total-row">'
-      +         '<td>Team total</td>'
-      +         '<td class="num tnum">' + totals.score + '</td>'
-      +         '<td class="num tnum">' + totals.goals + '</td>'
-      +         '<td class="num tnum">' + totals.assists + '</td>'
-      +         '<td class="num tnum">' + totals.saves + '</td>'
-      +         '<td class="num tnum">' + totals.shots + '</td>'
-      +         '<td class="num tnum">' + totals.demos + '</td>'
-      +         '<td class="num tnum">' + totals.touches + '</td>'
-      +         '<td></td><td></td><td></td>'
+      +         '<td class="player-cell">Team total</td>'
+      +         '<td class="num tnum" data-label="Score">' + totals.score + '</td>'
+      +         '<td class="num tnum" data-label="Goals">' + totals.goals + '</td>'
+      +         '<td class="num tnum" data-label="Assists">' + totals.assists + '</td>'
+      +         '<td class="num tnum" data-label="Saves">' + totals.saves + '</td>'
+      +         '<td class="num tnum" data-label="Shots">' + totals.shots + '</td>'
+      +         '<td class="num tnum" data-label="Demos">' + totals.demos + '</td>'
+      +         '<td class="num tnum" data-label="Touches">' + totals.touches + '</td>'
+      +         '<td class="m-none"></td><td class="m-none"></td><td class="m-none"></td>'
       +       '</tr>'
       +     '</tbody>'
       +   '</table>'
@@ -5602,6 +5604,11 @@ def _player_breakdown_html(store, primary_id: str | None, name: str | None,
     return "".join(out)
 
 
+def _soft_breaks(name: str) -> str:
+    """Let a long (already escaped) name break between its words, not mid-word."""
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=_)(?=[^_])", "<wbr>", name)
+
+
 def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
                        include_bots: bool = False,
                        mode_filter: int | None = None,
@@ -5861,7 +5868,7 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
     for i, slot in enumerate(slots):
         # slot is a raw, user-controlled player name (from ?names= or defaults).
         display_name = html.escape(slot or f"(empty slot {i+1})")
-        header_cells.append(f'<th class="compare-col">{display_name}</th>')
+        header_cells.append(f'<th class="compare-col">{_soft_breaks(display_name)}</th>')
 
     def winner_classes(values, higher_better):
         clean = [v for v in values
@@ -5890,7 +5897,7 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
             for label, f_tot, f_avg, totals_vals, avg_vals, higher_better in section_metrics:
                 cells = []
                 for tot, avg in zip(totals_vals, avg_vals):
-                    sub = (f_avg(avg) + " / match") if (
+                    sub = (f_avg(avg) + "<span class='per'> / match</span>") if (
                         isinstance(avg, (int, float)) and not isinstance(avg, _NotTracked)) else ""
                     cells.append((fmt_cell(tot, f_tot), sub))
                 metrics.append((label, cells, winner_classes(avg_vals, higher_better)))
@@ -5959,7 +5966,7 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
           {"".join(selectors)}
         </div>
         <input type="hidden" name="last" value="{_cur_last}">
-        <button type="submit" class="copy-btn" style="padding:8px 18px;font-size:12px">Compare</button>
+        <button type="submit" class="copy-btn compare-go">Compare</button>
       </form>
 
       <div id="cmp-root" class="cmp-root" data-layout="side">
@@ -6587,7 +6594,7 @@ def _club_detail_html(store, club_name: str,
             Every player they fielded across the matches above.
           </span>
         </div>
-        <table class="history">
+        <table class="history t-roster">
           <thead><tr>
             <th class="num rank">#</th>
             <th>Player</th>
@@ -6790,7 +6797,7 @@ def _clan_page_html(store, members: list[str], *, self_name: str | None = None,
         '<div class="section-title" style="padding:14px 18px 6px"><span>Club members</span>'
         '<span class="dim" style="text-transform:none;letter-spacing:0">'
         'Each member&rsquo;s stats in club matches.</span></div>'
-        '<div class="tscroll"><table class="history"><thead><tr><th>Member</th>'
+        '<div class="tscroll"><table class="history t-members"><thead><tr><th>Member</th>'
         f'<th class="num">Matches</th><th class="num">W-L</th>'
         f'<th class="num">{_stat_icon_html("Goals")}Goals</th>'
         f'<th class="num">{_stat_icon_html("Assists")}Assists</th>'
@@ -6896,9 +6903,9 @@ def _clan_page_html(store, members: list[str], *, self_name: str | None = None,
               <b class="tnum">{cm['team1_score']}</b>
               <span class="score-team team-orng" title="{html.escape(cm['team1_name'])}">{html.escape(cm['team1_name'])}</span>
             </td>
-            <td class="dim">{arena}</td>
+            <td class="dim arena-cell">{arena}</td>
             <td class="clan-members-cell">{member_chips}</td>
-            <td>{_mvp_cell_html(mvps_lookup.get(cm['id']))}</td>
+            <td class="m-mvp">{_mvp_cell_html(mvps_lookup.get(cm['id']))}</td>
           </tr>
         """)
     if not match_rows:
@@ -6955,7 +6962,7 @@ def _clan_page_html(store, members: list[str], *, self_name: str | None = None,
                 Other named clubs matched up against.
               </span>
             </div>
-            <div class="tscroll"><table class="history">
+            <div class="tscroll"><table class="history t-rivals">
               <thead><tr>
                 <th class="num rank">#</th>
                 <th>Club</th>
@@ -7345,7 +7352,7 @@ def _admin_page_html(*, authed: bool, since: float | None = None,
         </form>
         <form method="post" action="/admin/stats-since" style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px">
           <input type="datetime-local" name="since" value="{local_val}" required style="{inp}">
-          <button type="submit" name="mode" value="custom" class="copy-btn" style="padding:0 14px">Set custom start</button>
+          <button type="submit" name="mode" value="custom" class="copy-btn" style="padding:0 14px;height:38px">Set custom start</button>
         </form>
       </div>
       <form method="post" action="/admin/logout" style="margin-top:18px">
@@ -7488,7 +7495,7 @@ def _download_page_html(*, ready: bool, wrong: bool) -> str:
         </ol>
       </div>
     """
-    return _page_wrap("Download client", body, active="download")
+    return _page_wrap("Download client", body, active="download", with_sidebar=False)
 
 
 def _nav(active: str = "", friend_mode: bool = False) -> str:
@@ -7983,7 +7990,7 @@ svg.plat-ic { width: 15px; height: 15px; flex: 0 0 auto; }
 }
 
 .nav-aside { display: flex; align-items: center; gap: 10px; }
-.nav-utils { display: flex; align-items: center; gap: 1px; }
+.nav-utils { display: flex; align-items: center; gap: 1px; font-size: 12.5px; }
 #nav-more {
   display: none; align-items: center; justify-content: center;
   width: 34px; height: 34px; padding: 0;
@@ -8000,7 +8007,7 @@ svg.plat-ic { width: 15px; height: 15px; flex: 0 0 auto; }
   padding: 7px 14px 7px 12px; cursor: pointer;
   font-family: inherit; font-size: 12px; font-weight: 600;
   letter-spacing: -0.005em;
-  transition: all 150ms ease;
+  transition: color 150ms ease, border-color 150ms ease;
 }
 #theme-toggle:hover, .theme-toggle:hover { color: var(--accent); border-color: var(--accent-line); }
 #theme-toggle svg, .theme-toggle svg { width: 14px; height: 14px; }
@@ -8092,6 +8099,7 @@ section, .card {
 .card-pad-lg { padding: 24px; }
 .section-title {
   display: flex; align-items: baseline; justify-content: space-between;
+  flex-wrap: wrap; gap: 4px 14px;
   margin: 0 0 14px;
   font-size: 12px; font-weight: 700; letter-spacing: 0.10em;
   text-transform: uppercase; color: var(--text-dim);
@@ -8235,16 +8243,7 @@ table.history tr.match-row:hover { background: var(--card-hover); }
    on focus/hover so the full name is readable. Apply to opposing-team cells
    in the history table and rivalries / opponents tables. */
 .club-name {
-  display: inline-block;
-  max-width: 200px;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  vertical-align: middle;
-}
-.club-name:hover, .club-name:focus {
-  overflow-x: auto;
-  text-overflow: clip;
+  overflow-wrap: anywhere;
 }
 /* The club page's own title shows the whole name (11/23: "Ball Touch..."). */
 h1 .club-name { display: inline; max-width: none; white-space: normal; overflow: visible; overflow-wrap: anywhere; }
@@ -8403,6 +8402,7 @@ h1 .club-name { display: inline; max-width: none; white-space: normal; overflow:
   color: var(--text-dim);
 }
 .plat-cell svg.plat-ic { display: block; }
+td.plat-cell { display: table-cell; width: auto; height: auto; }
 /* Wide tables scroll horizontally within their box instead of blowing out the
    page on mobile / tiny windows. */
 .tscroll { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; }
@@ -8532,7 +8532,8 @@ time { white-space: nowrap; }
   justify-content: flex-end; flex-direction: row-reverse;
 }
 .match-hero .side .team-meta { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
-.match-hero .side.right .team-meta { align-items: flex-end; }
+.match-hero .side.right .team-meta { align-items: flex-end; text-align: right; }
+.match-hero .side.right .result-pill { align-self: flex-end; }
 .match-hero .team-stripe { width: 8px; height: 72px; border-radius: 0; flex-shrink: 0; }
 .match-hero .side.left  .team-stripe  { background: var(--team-blue); }
 .match-hero .side.right .team-stripe { background: var(--team-orng); }
@@ -8541,11 +8542,8 @@ time { white-space: nowrap; }
   font-weight: 800;
   letter-spacing: -0.02em;
   color: var(--text);
-  /* Single-line ellipsis so the giant score never gets overlapped. Hover the
-     name (title attr) to read the full long club tag. */
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  /* A long club name takes a second line: never cut off, never under the score. */
+  overflow-wrap: anywhere;
   line-height: 1.15;
   max-width: 100%;
   min-width: 0;
@@ -8556,7 +8554,7 @@ time { white-space: nowrap; }
 .match-hero .side.left  .team-tag { color: var(--team-blue); }
 .match-hero .side.right .team-tag { color: var(--team-orng); }
 .match-hero .result-pill {
-  display: inline-block; margin-top: 6px;
+  display: inline-block; margin-top: 6px; align-self: flex-start;
   font-size: 11px; font-weight: 800; letter-spacing: 0.14em;
   text-transform: uppercase;
   padding: 3px 8px; border-radius: 0;
@@ -8906,7 +8904,7 @@ time { white-space: nowrap; }
 .bs-card { background: var(--card); border: 1px solid var(--accent-line); border-radius: 10px;
   padding: 12px 14px; margin-bottom: 14px; overflow-x: auto; }
 .bs-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
-  color: var(--text); margin-bottom: 8px; display: flex; align-items: baseline; gap: 8px; }
+  color: var(--text); margin-bottom: 8px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
 .bs-title .dim { font-size: 10px; font-weight: 500; text-transform: none; letter-spacing: 0;
   color: var(--text-faint); }
 .bs-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
@@ -9249,12 +9247,12 @@ td.rank, th.rank { color: var(--text-faint); font-weight: 600;
 
 /* Misc */
 .divider { height: 1px; background: var(--border); margin: 16px 0; }
-.breadcrumb { font-size: 12px; color: var(--text-dim); margin-bottom: 12px; }
+.breadcrumb { font-size: 12px; color: var(--text-dim); margin-bottom: 12px; display: flex; align-items: center; }
 .breadcrumb a {
   color: var(--text-dim); text-decoration: none; cursor: pointer;
   padding: 4px 10px; border-radius: 0;
   background: var(--card); border: 1px solid var(--border);
-  font-weight: 600;
+  font-weight: 600; white-space: nowrap;
 }
 .breadcrumb a:hover { color: var(--accent); border-color: var(--accent-line); }
 .empty {
@@ -9336,8 +9334,8 @@ td.rank, th.rank { color: var(--text-faint); font-weight: 600;
   .players-table th:nth-child(11), .players-table td:nth-child(11) { display: none; }
   .players-table th, .players-table td { padding-left: 6px; padding-right: 6px; }
   .players-wrap { padding: 12px 8px; }
-  .players-table td:nth-child(2) { max-width: 116px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .players-table .wl-pct { display: block; font-size: 11px; }
+  .players-table td:nth-child(2) { overflow-wrap: anywhere; }
+  .players-table .wl-pct { display: none; }
 }
 
 /* Overlay picker - single-column 4-row stack, each card spans the page */
@@ -9398,7 +9396,7 @@ td.rank, th.rank { color: var(--text-faint); font-weight: 600;
   border-radius: 0; padding: 4px 4px 4px 12px;
   font-size: 12px; font-family: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
 }
-.copy-row code { color: var(--text-dim); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copy-row code { color: var(--text-dim); flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .copy-btn {
   background: var(--accent); color: var(--on-accent); border: none;
   border-radius: 0; padding: 6px 12px; cursor: pointer;
@@ -9411,9 +9409,9 @@ td.rank, th.rank { color: var(--text-faint); font-weight: 600;
 .open-link:hover { text-decoration: underline; }
 
 /* Prose width cap - long-form text reads better at ~62ch */
-.prose { max-width: 680px; }
+.prose { max-width: 680px; margin: 0 auto; }
 .prose section { background: var(--card); border: 1px solid var(--border); border-radius: 0; padding: 20px 24px; margin: 0 0 14px 0; max-width: 680px; }
-.prose p, .prose ul, .prose ol, .prose li { max-width: 60ch; }
+.prose p, .prose ul, .prose ol, .prose li, .prose .codeblock { max-width: none; }
 .prose section h2 { color: var(--text-dim); }
 .prose code, code {
   background: var(--card-2); border: 1px solid var(--border);
@@ -9654,10 +9652,6 @@ body.compact th, body.compact td { padding: 7px 10px; }
 /* Inline team-name used in the score cell of the dense history list */
 .score-team {
   display: inline-block;
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   font-weight: 700;
   vertical-align: middle;
 }
@@ -10061,7 +10055,7 @@ table.history th .rl-icon,
 }
 .pb-event {
   display: grid;
-  grid-template-columns: 48px 78px 1fr;
+  grid-template-columns: 48px 112px minmax(0, 1fr);
   gap: 8px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--border);
@@ -10084,6 +10078,7 @@ table.history th .rl-icon,
   font-variant-numeric: tabular-nums;
 }
 .pb-event-tag {
+  white-space: nowrap;
   font-size: 9px;
   font-weight: 800;
   letter-spacing: 0.08em;
@@ -10094,7 +10089,8 @@ table.history th .rl-icon,
   align-self: center;
   text-align: center;
 }
-.pb-event-body { color: var(--text); align-self: center; }
+.pb-event-time { align-self: center; }
+.pb-event-body { color: var(--text); align-self: center; overflow-wrap: anywhere; }
 .pb-event-body b { font-weight: 700; }
 .pb-event-meta { color: var(--text-dim); font-size: 11px; margin-left: 4px; }
 
@@ -10240,7 +10236,7 @@ table.history th .rl-icon,
 .cmp-root[data-layout="stack"] .fm-grid-multi { grid-template-columns: minmax(0, 640px); justify-content: center; }
 .cmp-stack-sec { margin-top: 16px; padding-bottom: 6px; }
 .cmp-stack-scroll { overflow-x: auto; }
-.cmp-stack-table { width: 100%; }
+.compare-table.cmp-stack-table { width: 100%; table-layout: auto; }
 .cmp-stack-table th, .cmp-stack-table td { white-space: nowrap; padding: 8px 12px; }
 .cmp-stack-table thead th.num { text-align: right; font-size: 11px; color: var(--text-dim); font-weight: 600; }
 .cmp-stack-table td.compare-val { text-align: right; }
@@ -10965,6 +10961,90 @@ body.live-mode-boost .boost-hud-percent {
   .boost-hud-card { padding: 22px 24px; }
 }
 
+/* Even rows and nothing cut off (1/1/2027) */
+table.history th.score-head { text-align: center; max-width: 420px; }
+table.history td.score-cell .row-chips { justify-content: center; max-width: 400px; }
+table.history th.num { white-space: nowrap; }
+.match-hero .team-name, .roster-team, .kpi-label, .section-title span { text-wrap: balance; }
+table.history .m-mvp .mvp-cell { display: flex; }
+.player-cell .chip { vertical-align: middle; }
+.compare-table td.compare-metric, .compare-table thead th.compare-metric-col { padding-left: 36px; }
+.compare-table td.compare-metric { position: relative; }
+.compare-table td.compare-metric .rl-icon { position: absolute; left: 14px; top: 50%; margin: -7px 0 0; }
+.compare-form .compare-go, .compare-slot select { height: 38px; box-sizing: border-box; }
+.compare-form .compare-go { padding: 0 18px; font-size: 12px; }
+@media (min-width: 1100px) {
+  /* Nine club tiles: one even row, not six and three. */
+  .kpi-row:has(> :nth-child(9):last-child) { grid-template-columns: repeat(9, minmax(0, 1fr)); }
+  .kpi-row:has(> :nth-child(9):last-child) .kpi { padding: 14px 6px; }
+  .kpi-row:has(> :nth-child(9):last-child) .kpi-value { font-size: 22px; }
+}
+@media (max-width: 760px) {
+  .wrapper .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-row > .kpi:nth-child(odd):last-child, .kpi-row > .kpi.primary:first-child:nth-last-child(odd) { grid-column: 1 / -1; }
+  .kpi-row:has(> .primary:first-child:nth-last-child(odd)) > .kpi:last-child { grid-column: auto; }
+  table.history td.score-cell:has(> .score-team) { display: flex !important; align-items: center; gap: 6px; }
+  td.score-cell > .score-team { flex: 1 1 0; min-width: 0; text-wrap: balance; }
+  td.score-cell > .score-team.team-blue { text-align: right; }
+  .side-filters .sf-title { min-width: 62px; }
+  .match-hero .middle .hero-meta { flex-direction: column; gap: 3px; }
+  .match-hero .middle .hero-meta-sep { display: none; }
+  /* A match is a small block instead of a row that runs off the screen. */
+  table.history:has(tr.match-row), table.history:has(tr.match-row) > tbody { display: block; width: 100%; }
+  table.history:has(tr.match-row) > thead { display: none; }
+  table.history tr.match-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 12px 2px; }
+  table.history tr.match-row > td { display: block; padding: 0; order: 3; }
+  table.history tr.match-row > td:has(.badge) { order: 0; }
+  table.history tr.match-row > td:has(time) { order: 1; margin-right: auto; }
+  table.history tr.match-row > td.m-mode { order: 1; }
+  table.history tr.match-row > td.score-cell { order: 2; flex: 1 0 100%; width: 100%; min-width: 0; max-width: none; }
+  table.history tr.match-row > td.m-mvp { order: 4; margin-left: auto; }
+  table.history tr.match-row > td.m-mvp:empty { display: none; }
+  table.history td.score-cell .vs-line { grid-template-columns: minmax(0, 1fr) 28px 22px 28px minmax(0, 1fr); max-width: none; }
+  table.history tr.match-row { position: relative; }
+  table.history td.score-cell .row-chips { position: absolute; top: 10px; right: 2px; margin: 0; }
+  .card table.history tr.match-row { padding: 12px 10px; }
+  .card table.history td.score-cell .row-chips { right: 10px; }
+  /* One even line of stats: the name above, the number below. */
+  table.history tr.match-row > td[data-label] { flex: 1 0 14%; min-width: 0; text-align: left; }
+  table.history td[data-label]::before { content: attr(data-label); display: block; font-size: 10px; letter-spacing: 0.02em;
+    text-transform: uppercase; color: var(--text-faint); font-family: "Inter", ui-sans-serif, sans-serif; }
+  table.history tr.match-row:has(td[data-label]) > td.arena-cell { order: 2; flex: 1 0 44%; white-space: normal; }
+  table.history tr.match-row:has(td[data-label]) > td.m-mvp { order: 2; flex: 1 0 44%; }
+  table.history tr.match-row:has(td[data-label]) > td.m-mvp .mvp-cell { justify-content: flex-end; }
+}
+@media (max-width: 600px) {
+  /* Wide stat tables keep the columns that rank people, as on the players page. */
+  .t-members :is(th, td):is(:nth-child(5), :nth-child(6), :nth-child(7), :nth-child(8)),
+  .t-rivals :is(th, td):nth-child(n + 6),
+  .t-roster :is(th, td):is(:nth-child(3), :nth-child(5), :nth-child(7), :nth-child(8), :nth-child(9), :nth-child(10)) { display: none; }
+  .t-members :is(th, td), .t-rivals :is(th, td), .t-roster :is(th, td) { padding-left: 6px; padding-right: 6px; }
+  .roster-card td.m-none { display: none; }
+  .roster-card .live-boost-bar { width: 100%; }
+  .t-members th .rl-icon { display: none; }
+  .bs-table td.player-cell { padding-left: 10px !important; }
+  .players-table th, .players-table td { padding-left: 4px; padding-right: 4px; }
+  .players-table td:nth-child(2) { width: 100%; font-size: 14px; }
+  .players-table th { letter-spacing: 0.04em; }
+  .players-table .rank { width: 26px; padding-right: 6px; }
+  .skill-row { grid-template-columns: 58px minmax(0, 1fr) 58px; }
+  .pb-event { grid-template-columns: 28px 84px minmax(0, 1fr); gap: 6px; padding: 8px; }
+  .pb-event-tag { letter-spacing: 0.04em; padding: 2px 4px; }
+  .pb-event-tag .rl-icon { display: none; }
+  .pb-event-meta { margin-left: 0; }
+  .fm-head { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
+  .fm-head .fm-opp, .fm-head .fm-orng { text-align: right; }
+  .bs-table td .nt { font-size: 0; border: 0; text-decoration: none; }
+  .bs-table td .nt::before { content: "\\2014"; font-size: 13px; }
+  .roster-card .total-row { background: var(--card-2); }
+  .roster-card .total-row td { background: none; }
+  .compare-table td.compare-metric, .compare-table thead th.compare-metric-col { padding-left: 8px !important; }
+  .compare-table td.compare-metric .rl-icon, .compare-avg .per { display: none; }
+  .compare-table thead th.compare-col { font-size: 11px; word-break: normal; }
+  .compare-slots { grid-template-columns: minmax(0, 1fr); flex: 1 0 100%; }
+  .compare-form .compare-go { width: 100%; }
+}
+
 </style>
 """
 
@@ -10977,6 +11057,7 @@ def _featured_players(store, *, limit: int = 8) -> list[dict]:
     if store is None:
         return []
     import os
+    from .analytics import valid_match_sql
     override = [p.strip() for p in os.environ.get("CHUMSTATS_FEATURED_PIDS", "").split(",") if p.strip()]
     try:
         with store._conn() as con:
@@ -10986,6 +11067,9 @@ def _featured_players(store, *, limit: int = 8) -> list[dict]:
                 FROM match_player_stats mps
                 WHERE COALESCE(mps.is_bot, 0) = 0
                   AND mps.primary_id NOT LIKE 'Unknown%'
+                  AND NOT EXISTS (SELECT 1 FROM match_player_stats x
+                                  WHERE x.match_id = mps.match_id AND x.is_bot = 1)
+                  """ + valid_match_sql(col="mps.match_id") + """
                 GROUP BY mps.primary_id
                 HAVING COUNT(DISTINCT mps.match_id) > 20
                 ORDER BY n DESC
@@ -11052,8 +11136,8 @@ _SPLASH_STYLE = """<style>
 .splash-cta .btn-ghost { border: 1px solid var(--accent-line); color: var(--text, #e8edf6); }
 .splash-cta .btn-ghost:hover { background: var(--accent-soft); }
 .splash-friends { margin-top: 8px; }
-.splash-friends h2 { font-family: "Inter", ui-sans-serif, sans-serif; font-stretch: 100%; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .09em; color: var(--text-dim); margin: 0 0 14px; }
-.splash-chips { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; }
+.splash-friends h2 { font-family: "Inter", ui-sans-serif, sans-serif; font-stretch: 100%; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .09em; color: var(--text-dim); margin: 0 0 14px; text-align: center; }
+.splash-chips { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 260px)); justify-content: center; gap: 12px; }
 .splash-chip {
   display: flex; flex-direction: column; gap: 4px; padding: 16px 18px;
   border-radius: 14px; background: var(--card, #131826);
@@ -11079,6 +11163,7 @@ _SPLASH_STYLE = """<style>
 @media (max-width: 700px) {
   .splash { min-height: auto; padding-top: 40px; }
   .splash-logo { width: 84px; height: 84px; }
+  .splash-chips { grid-template-columns: minmax(0, 1fr); }
 }
 </style>"""
 

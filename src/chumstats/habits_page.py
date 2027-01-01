@@ -54,7 +54,7 @@ CSS = """<style>
 .ctl tr>:first-child{text-align:left;padding-left:0}
 .ctl small{display:block;color:var(--text-dim);font-size:13px}
 .ctl th,.ctl td{border-bottom:0;background:none;text-transform:none;letter-spacing:0}
-.ctl tbody th{font-size:15px;color:var(--text)}.ctl td{font-size:15px}
+.ctl tbody th{font-size:15px;color:var(--text)}.ctl td{font-size:15px;white-space:nowrap}
 .ctl .hit td,.ctl .hit th{font-weight:600}.ctl .hit small{font-weight:400}
 .ctl .seg{display:inline-flex;border:1px solid var(--border-strong);border-radius:6px;overflow:hidden;margin:14px 0 0}
 .ctl .seg a{display:block;height:44px;padding:0 16px;font-size:14px;line-height:44px;color:var(--text-dim);text-decoration:none}
