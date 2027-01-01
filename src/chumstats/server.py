@@ -2562,7 +2562,7 @@ def _players_directory_html(store, self_primary_id: str | None = None,
         return f"""
           <tr class="player-row">
             <td class="num tnum rank">{rank}</td>
-            <td><a class="player-link" href="{href}">{html.escape(r["name"])}</a> {tag}</td>
+            <td><a class="player-link" href="{href}">{_soft_breaks(html.escape(r["name"]))}</a> {tag}</td>
             <td class="plat-cell" title="{html.escape(r["platform"] or '')}">{_platform_icon_html(r["platform"], size=15)}</td>
             <td class="num tnum">{r["n"]}</td>
             <td class="num tnum" style="white-space:nowrap"><b>{wins}</b><span class="dim">-{r["n"] - wins}</span> <span class="dim wl-pct">({winpct:.0f}%)</span></td>
@@ -5925,10 +5925,10 @@ def _compare_page_html(store, slots: list[str], *, self_name: str | None = None,
         for i, slot in enumerate(slots):
             nm = html.escape(slot or f"(empty slot {i+1})")
             tds = [f'<th class="cmp-stack-name" scope="row">{nm}</th>']
-            for _lbl, cells, classes in metrics:
+            for lbl, cells, classes in metrics:
                 main, sub = cells[i]
                 sub_html = f'<div class="compare-avg">{sub}</div>' if sub else ""
-                tds.append(f'<td class="{("compare-val " + classes[i]).strip()}">'
+                tds.append(f'<td class="{("compare-val " + classes[i]).strip()}" data-label="{html.escape(lbl)}">'
                            f'<div class="compare-tot">{main}</div>{sub_html}</td>')
             body_rows.append(f'<tr>{"".join(tds)}</tr>')
         stacked_html.append(
@@ -10237,10 +10237,24 @@ table.history th .rl-icon,
 .cmp-stack-sec { margin-top: 16px; padding-bottom: 6px; }
 .cmp-stack-scroll { overflow-x: auto; }
 .compare-table.cmp-stack-table { width: 100%; table-layout: auto; }
-.cmp-stack-table th, .cmp-stack-table td { white-space: nowrap; padding: 8px 12px; }
+.compare-table.cmp-stack-table :is(th, td) { white-space: nowrap; padding: 8px 9px; }
 .cmp-stack-table thead th.num { text-align: right; font-size: 11px; color: var(--text-dim); font-weight: 600; }
 .cmp-stack-table td.compare-val { text-align: right; }
 .cmp-stack-name { text-align: left; font-weight: 700; text-transform: none; letter-spacing: 0; position: sticky; left: 0; background: var(--card); }
+.compare-table.cmp-stack-table .cmp-stack-name { padding: 8px 12px; font-size: 13px; color: var(--text); }
+.compare-table.cmp-stack-table tbody tr:last-child th { border-bottom: none; }
+.cmp-stack-table thead .rl-icon { margin-right: 5px; }
+@media (max-width: 760px) {
+  /* Each player becomes a block of labelled numbers, nothing runs off the side. */
+  .cmp-stack-table thead { display: none; }
+  .cmp-stack-table, .cmp-stack-table tbody { display: block; }
+  .cmp-stack-table tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 10px 0; border-bottom: 1px solid var(--border); }
+  .cmp-stack-table tbody tr:last-child { border-bottom: 0; }
+  .cmp-stack-table tbody tr:has(> :nth-child(5):last-child) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .compare-table.cmp-stack-table .cmp-stack-name { grid-column: 1 / -1; position: static; border: 0; padding: 4px 8px; }
+  .compare-table.cmp-stack-table td.compare-val { display: flex; flex-direction: column; justify-content: flex-end; text-align: left; white-space: normal; border: 0; padding: 6px 8px; }
+  .cmp-stack-table td[data-label]::before { content: attr(data-label); font: 500 11px/1.3 "Inter", ui-sans-serif, sans-serif; color: var(--text-dim); margin-bottom: 2px; }
+}
 /* Not tracked: a stat the live feed cannot give for this player */
 .nt { color: var(--text-faint); font-size: 11.5px; font-weight: 500; border-bottom: 1px dotted var(--text-faint); cursor: help; white-space: nowrap; }
 .hm-layer { mix-blend-mode: screen; }
@@ -10968,6 +10982,9 @@ table.history th.num { white-space: nowrap; }
 .match-hero .team-name, .roster-team, .kpi-label, .section-title span { text-wrap: balance; }
 table.history .m-mvp .mvp-cell { display: flex; }
 .player-cell .chip { vertical-align: middle; }
+table.history:has(.score-team) :is(th, td) { padding-left: 7px; padding-right: 7px; }
+table.history .score-team { font-size: 13px; }
+table.history tr.match-row td.score-cell:has(> .score-team) { min-width: 0; }
 .compare-table td.compare-metric, .compare-table thead th.compare-metric-col { padding-left: 36px; }
 .compare-table td.compare-metric { position: relative; }
 .compare-table td.compare-metric .rl-icon { position: absolute; left: 14px; top: 50%; margin: -7px 0 0; }
@@ -11009,8 +11026,8 @@ table.history .m-mvp .mvp-cell { display: flex; }
   table.history tr.match-row > td[data-label] { flex: 1 0 14%; min-width: 0; text-align: left; }
   table.history td[data-label]::before { content: attr(data-label); display: block; font-size: 10px; letter-spacing: 0.02em;
     text-transform: uppercase; color: var(--text-faint); font-family: "Inter", ui-sans-serif, sans-serif; }
-  table.history tr.match-row:has(td[data-label]) > td.arena-cell { order: 2; flex: 1 0 44%; white-space: normal; }
-  table.history tr.match-row:has(td[data-label]) > td.m-mvp { order: 2; flex: 1 0 44%; }
+  table.history tr.match-row:has(td[data-label]) > td.arena-cell { order: 2; flex: 1 1 30%; min-width: 0; white-space: normal; }
+  table.history tr.match-row:has(td[data-label]) > td.m-mvp { order: 2; flex: 1 0 54%; }
   table.history tr.match-row:has(td[data-label]) > td.m-mvp .mvp-cell { justify-content: flex-end; }
 }
 @media (max-width: 600px) {
@@ -11020,11 +11037,12 @@ table.history .m-mvp .mvp-cell { display: flex; }
   .t-roster :is(th, td):is(:nth-child(3), :nth-child(5), :nth-child(7), :nth-child(8), :nth-child(9), :nth-child(10)) { display: none; }
   .t-members :is(th, td), .t-rivals :is(th, td), .t-roster :is(th, td) { padding-left: 6px; padding-right: 6px; }
   .roster-card td.m-none { display: none; }
-  .roster-card .live-boost-bar { width: 100%; }
+  .roster-card td.live-boost-cell, .roster-card .live-boost-bar { min-width: 0; }
+  .kpi .kpi-label { letter-spacing: 0.05em; }
   .t-members th .rl-icon { display: none; }
   .bs-table td.player-cell { padding-left: 10px !important; }
   .players-table th, .players-table td { padding-left: 4px; padding-right: 4px; }
-  .players-table td:nth-child(2) { width: 100%; font-size: 14px; }
+  .players-table td:nth-child(2) { width: 100%; font-size: 13px; }
   .players-table th { letter-spacing: 0.04em; }
   .players-table .rank { width: 26px; padding-right: 6px; }
   .skill-row { grid-template-columns: 58px minmax(0, 1fr) 58px; }
