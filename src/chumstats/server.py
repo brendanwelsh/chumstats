@@ -27,6 +27,7 @@ import os
 import json
 import logging
 import mimetypes
+import re
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -900,9 +901,12 @@ def make_app(broadcaster: Broadcaster, *, store=None,
         # Constant-time compare so the single shared password can't be probed.
         if not hmac.compare_digest(payload.join_password.strip().encode(), join_pw.encode()):
             raise HTTPException(status_code=403, detail="wrong join password")
+        payload.primary_id = payload.primary_id.strip()
         if not payload.primary_id or payload.primary_id.startswith("Unknown"):
             raise HTTPException(status_code=400,
                                 detail="couldn't detect your Rocket League account yet -- play a match first, then retry")
+        if not re.fullmatch(r"[A-Za-z0-9]{1,20}\|[A-Za-z0-9_-]{1,64}\|\d{1,2}", payload.primary_id):
+            raise HTTPException(status_code=400, detail="that is not a Rocket League account id")
         # Only ISSUE a key when creating a brand-new account. We must NOT hand an
         # existing user's key back to anyone who merely knows their primary_id
         # (which is public — it's in the ?pid= links on every player page) plus
@@ -914,6 +918,12 @@ def make_app(broadcaster: Broadcaster, *, store=None,
                 status_code=409,
                 detail="that account is already registered -- if you've lost your key, "
                        "ask whoever runs the server to reissue it")
+        # Ids are public (?pid= links), so the shared password does not prove who is
+        # asking. A player who already has games here is added by the owner.
+        if store.has_played(payload.primary_id):
+            raise HTTPException(
+                status_code=403,
+                detail="that player already has games here -- ask whoever runs the server to add you")
         user = store.create_user(payload.primary_id,
                                  payload.display_name or payload.primary_id)
         return {

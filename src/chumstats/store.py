@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Iterable
 
@@ -48,7 +49,7 @@ CREATE INDEX IF NOT EXISTS idx_matches_started ON matches(started_at);
 
 CREATE TABLE IF NOT EXISTS match_player_stats (
     match_id    TEXT NOT NULL,
-    primary_id  TEXT NOT NULL,                   -- e.g. "Steam|76561...|0" or "Unknown|0|0"
+    primary_id  TEXT NOT NULL,                   -- e.g. "Steam|76561...|0"; bots: "Unknown|0|<name>" (bot_row_id)
     name        TEXT NOT NULL,
     team_num    INTEGER NOT NULL,
     goals       INTEGER NOT NULL DEFAULT 0,
@@ -132,6 +133,23 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 """
+
+BOT_ID = "Unknown|0|0"   # the game gives every bot this same id
+
+
+def bot_row_id(primary_id: str, name: str) -> str:
+    """The id a row is stored under. Bots share one id in the game's feed, so two
+    bots on a team used to land on one row; their name tells them apart."""
+    return f"Unknown|0|{name}" if primary_id == BOT_ID else primary_id
+
+
+def _bot_mvp(bots, winner: int):
+    """(primary_id, name) of the one bot that is MVP. The feed's shared id flags
+    every bot at once; the game's rule is the top score on the winning team.
+    `bots` = (primary_id, name, team_num, score) of the flagged bots."""
+    won = [b for b in bots if b[2] == winner]
+    return max(won, key=lambda b: b[3] or 0)[:2] if won else None
+
 
 # Manual identity merges: the same person playing on more than one account.
 # Keyed by the alias account's primary_id -> the canonical (name, primary_id) it
@@ -335,6 +353,8 @@ class Store:
                 c.execute("ALTER TABLE match_player_stats_new RENAME TO match_player_stats")
                 c.execute("CREATE INDEX IF NOT EXISTS idx_mps_primary "
                           "ON match_player_stats(primary_id)")
+        c.execute("UPDATE OR IGNORE match_player_stats SET primary_id = 'Unknown|0|' || name "
+                  "WHERE primary_id = ? AND name NOT IN ('', '0')", (BOT_ID,))
 
     _only: tuple | None = None
 
@@ -414,6 +434,8 @@ class Store:
     # --- writes -------------------------------------------------------------
 
     def save_match(self, s: MatchSummary) -> None:
+        bot_mvp = _bot_mvp([(p.primary_id, p.name, p.team_num, p.score) for p in s.players
+                            if p.is_bot and s.is_mvp.get(p.primary_id)], s.winner_team_num)
         with self._conn(scoped=False) as c:
             c.execute(
                 """
@@ -449,10 +471,11 @@ class Store:
                 """,
                 [
                     (
-                        s.match_id, p.primary_id, p.name, p.team_num,
+                        s.match_id, bot_row_id(p.primary_id, p.name), p.name, p.team_num,
                         p.goals, p.shots, p.assists, p.saves, p.demos, p.touches, p.score,
                         1 if p.is_bot else 0,
-                        1 if s.is_mvp.get(p.primary_id) else 0,
+                        1 if (bot_mvp == (p.primary_id, p.name) if p.is_bot
+                              else s.is_mvp.get(p.primary_id)) else 0,
                         p.platform,
                         p.ticks_total, p.ticks_on_wall, p.ticks_on_ground, p.ticks_in_air,
                         p.ticks_boosting, p.ticks_supersonic, p.ticks_zero_boost, p.ticks_full_boost,
@@ -580,6 +603,14 @@ class Store:
             r = c.execute("SELECT * FROM users WHERE primary_id = ?", (primary_id,)).fetchone()
         return dict(r) if r else None
 
+    def has_played(self, primary_id: str) -> bool:
+        """True when this player already has games here (or is someone's second account)."""
+        if primary_id in PLAYER_ALIASES:
+            return True
+        with self._conn(scoped=False) as c:
+            return c.execute("SELECT 1 FROM match_player_stats WHERE primary_id = ? LIMIT 1",
+                             (primary_id,)).fetchone() is not None
+
     def list_users(self) -> list[dict]:
         with self._conn(scoped=False) as c:
             rows = c.execute(
@@ -609,7 +640,9 @@ class Store:
             meant an alias-account re-upload deleted nothing (DELETE targeted
             the alias pid) and the re-insert was OR IGNOREd — a silent no-op."""
             a = PLAYER_ALIASES.get(row.get("primary_id"))
-            return {**row, "name": a[0], "primary_id": a[1]} if a else row
+            if a:
+                return {**row, "name": a[0], "primary_id": a[1]}
+            return {**row, "primary_id": bot_row_id(row["primary_id"], row["name"])}
 
         owner_alias = PLAYER_ALIASES.get(owner_primary_id)
         canonical_owner = owner_alias[1] if owner_alias else owner_primary_id
@@ -744,8 +777,13 @@ class Store:
                     result["raw_events_skipped"]  = len(new_raw)
 
             # other_rows: first writer wins per (canonical) primary_id.
-            for r in payload.get("other_rows", []):
-                r = _canon(r)
+            others = [_canon(r) for r in payload.get("other_rows", [])]
+            bot_mvp = _bot_mvp([(r["primary_id"], r["name"], r["team_num"], r.get("score", 0))
+                                for r in others if r.get("is_bot") and r.get("is_mvp")],
+                               payload["winner_team_num"])
+            for r in others:
+                if r.get("is_bot"):
+                    r["is_mvp"] = bot_mvp == (r["primary_id"], r["name"])
                 exists = c.execute(
                     "SELECT 1 FROM match_player_stats WHERE match_id = ? AND primary_id = ?",
                     (match_id, r["primary_id"]),
@@ -914,7 +952,9 @@ class Store:
                 "SELECT DISTINCT match_id FROM raw_events "
                 "WHERE event = 'UpdateState' AND match_id IS NOT NULL"
             )}
-            existing = {r[0] for r in c.execute("SELECT id FROM matches")}
+            existing = {r[0]: r[1:] for r in c.execute(
+                "SELECT m.id, m.started_at, m.ended_at, x.duration_seconds FROM matches m "
+                "LEFT JOIN match_extras x ON x.match_id = m.id")}
             # Stream the cursor while this connection is open (same shape as
             # backfill_from_raw_events): fetchall() here pulled the entire
             # multi-GB tick firehose into memory at once.
@@ -947,11 +987,16 @@ class Store:
         # instead of dropping them — consistent with the live ingest path.
         for s in summaries:
             if s.match_id in with_ticks:
+                start, end, length = existing.get(s.match_id, (None, None, None))
+                if start is not None and not (s.started_at <= end and s.ended_at >= start):
+                    # Uploaded events carry the upload moment, not the play moment.
+                    s = replace(s, started_at=start, ended_at=end,
+                                duration_seconds=length or s.duration_seconds)
                 self.save_match(s)  # INSERT OR REPLACE -> overwrite + restamp version
                 replaced += 1
         return {
             "replaced": replaced,
-            "skipped_pruned": len(existing - with_ticks),
+            "skipped_pruned": len(existing.keys() - with_ticks),
             "with_ticks": len(with_ticks),
         }
 
