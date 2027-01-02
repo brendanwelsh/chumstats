@@ -11,7 +11,7 @@
   &nbsp;·&nbsp; <a href="#how-it-works">How&nbsp;it&nbsp;works</a>
   &nbsp;·&nbsp; <a href="#deployment-one-machine-or-a-whole-friend-group">Deployment</a>
   &nbsp;·&nbsp; <a href="#stats-api-reference">Stats&nbsp;API</a>
-  <br><sub><b><a href="https://chumstats.com">chumstats.com</a></b> is a live instance with real data from my friend group — <b>950+ players</b> across <b>390+ matches</b>.</sub>
+  <br><sub><b><a href="https://chumstats.com">chumstats.com</a></b> is a live instance with real data from my friend group — <b>1,200+ players</b> across <b>520+ matches</b>.</sub>
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 <p align="center">
   <img src="docs/images/heatmap.png" width="900" alt="Touch heatmap — every logged ball-hit across all stored matches, rotated so the player always attacks right, brighter = more touches, split into defensive / neutral / offensive thirds">
 </p>
-<p align="center"><sub>A <b>touch heatmap</b> from every logged <code>BallHit</code> — here <b>9,500+ touches across 300+ matches</b>, rotated so the player always attacks → and split into thirds (kickoff touches excluded so they don't skew it).</sub></p>
+<p align="center"><sub>A <b>touch heatmap</b> from every logged <code>BallHit</code> — here <b>16,000+ touches across 520+ matches</b>, rotated so the player always attacks → and split into thirds (kickoff touches excluded so they don't skew it).</sub></p>
 
 <p align="center">
   <img src="docs/images/live.png" width="900" alt="Live overlay — both rosters with live score, goals/assists/saves/shots/demos, touches, boost bars, speed, and ground/air/wall position">
